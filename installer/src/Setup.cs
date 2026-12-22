@@ -60,7 +60,7 @@ internal sealed class Wizard:Form{
  }
  static string ReadReg(string key,string name){using(var k=Registry.CurrentUser.OpenSubKey(key)){return k==null?null:k.GetValue(name) as string;}}
  static string RunKey{get{return Brand.Fixture?Brand.RegKey:@"Software\Microsoft\Windows\CurrentVersion\Run";}} static string RunName{get{return Brand.Fixture?"TestRun":"PocketPCRemote_HomeTray";}}
- static bool SameManagedRun(string old,string path){return !String.IsNullOrEmpty(path)&&Eq(old,Quote(Path.Combine(path,"PocketPCRemote.exe"))+" --background");}
+ static bool SameManagedRun(string old,string path){if(!String.IsNullOrEmpty(path)&&Eq(EqPath(path),EqPath(ReadReg(Brand.RegKey,"Path")??path))){var r=ReadReg(Brand.RegKey,"RuntimePath");if(!String.IsNullOrEmpty(r)&&Eq(EqPath(r),EqPath(ProtectedRuntimePath())))path=r;}return !String.IsNullOrEmpty(path)&&Eq(old,Quote(Path.Combine(path,"PocketPCRemote.exe"))+" --background");}
  static bool LegacyRun(string old){if(String.IsNullOrEmpty(old)||!old.StartsWith("\"")||!old.EndsWith("\" --background",StringComparison.OrdinalIgnoreCase))return false;string path=old.Substring(1,old.Length-1-("\" --background").Length);try{return !path.StartsWith(@"\\")&&Path.IsPathRooted(path)&&Eq(Path.GetFileName(path),"PocketPCRemote.exe")&&File.Exists(path);}catch{return false;}}
  static Label L(string text,int x,int y,int w,int h,Font font,Color color){var l=new Label{Text=text,Left=x,Top=y,Width=w,Height=h,Font=font,ForeColor=color,BackColor=Color.Transparent};return l;}
  static void Style(Button b,string txt,int x,int y,int w,bool primary){b.Cursor=Cursors.Hand;b.Text=txt;b.SetBounds(x,y,w,34);b.ForeColor=primary?ink:fg;b.BackColor=primary?violet:Color.FromArgb(38,37,48);b.FlatStyle=FlatStyle.Flat;b.FlatAppearance.BorderSize=0;}
@@ -93,21 +93,27 @@ internal sealed class Wizard:Form{
    info.SetBounds(26,330+extra,550,68);info.ForeColor=sub;info.Text="Настройки и сопряжение сохранятся. Если прежний пульт открыт, закройте его через значок в трее → Выход.";Controls.Add(info);
    Style(cancel,"Отмена",340,412+extra,96,false);cancel.CausesValidation=false;cancel.Click+=(o,e)=>{if(!busy)Close();};Controls.Add(cancel);
    Style(install,"Установить",446,412+extra,130,true);install.Click+=async (o,e)=>await Go();Controls.Add(install);
+   Shown+=async (o,e)=>await ShowNetwork();
    CancelButton=cancel;FormClosing+=(o,e)=>{if(busy)e.Cancel=true;};
  }
  static bool Running(){foreach(var n in (IsFixtureBuild()?new[]{"PCBuddyIsolatedQATray"}:new[]{"PocketPCRemote","pocket-pc-remote"})){foreach(var p in Process.GetProcessesByName(n))using(p){if(p.SessionId==Process.GetCurrentProcess().SessionId)return true;}}return false;}
- internal enum InstallPlan { Back, Install, InstallWithRule, InstallWithoutRequestedRule }
- internal static InstallPlan ChooseInstall(string dir,string risk,bool requestNetwork,Func<string,bool> confirm,Func<string,DialogResult> confirmNetwork){
-   if(String.IsNullOrEmpty(risk))return requestNetwork?InstallPlan.InstallWithRule:InstallPlan.Install;
-   string msg="Другой пользователь этого ПК может заменить папку:\n"+risk.Replace("\n","; ")+"\n\nТогда при запуске PC Buddy, в том числе из автозагрузки, может открыться чужая программа с вашими правами. Права папок мастер не меняет.\n\nБезопаснее выбрать личную папку. Всё равно установить в "+dir+"?";
-   if(!confirm(msg))return InstallPlan.Back;
-   if(!requestNetwork)return InstallPlan.Install;
-   string exe=Path.Combine(dir,"PocketPCRemote.exe");
-   string networkWarning="Правило брандмауэра привязано к пути, а не к подписи или хешу файла:\n"+exe+"\n\nПосле завершения установки другой пользователь может заменить файл по этому пути, и другая программа получит разрешение по прежнему правилу. Исключение может остаться после удаления PC Buddy. Безопаснее выбрать личную папку.\n\nДа — разрешить правило только для этого EXE, в частной домашней сети (запрос UAC).\nНет — установить здесь без создания или изменения сетевого правила.\nОтмена — вернуться к выбору папки.";
-   var choice=confirmNetwork(networkWarning);
-   if(choice==DialogResult.Yes)return InstallPlan.InstallWithRule;
-   if(choice==DialogResult.No)return InstallPlan.InstallWithoutRequestedRule;
-   return InstallPlan.Back;
+ // A shared installation remains selected by the user; no firewall rule or startup entry points there.
+ internal static string ProtectedRuntimePath(){
+   string local=Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+   if(String.IsNullOrEmpty(local))throw new IOException("LocalAppData is unavailable.");
+   return Path.Combine(local,IsFixtureBuild()?"PCBuddyRuntimeQA-"+Brand.UpgradeCode.Trim('{','}'): "PCBuddyRuntime");
+ }
+ internal static string SelectRuntimeDirectory(string dir,string risk,string priorRuntime){
+   string protectedPath=ProtectedRuntimePath();
+   if(Eq(EqPath(dir),EqPath(protectedPath)))throw new IOException("Choose a separate installation folder.");
+   // Keep an existing protected runtime stable even if the selected folder's ACL changes.
+   return !String.IsNullOrEmpty(risk)||(!String.IsNullOrEmpty(priorRuntime)&&Eq(EqPath(priorRuntime),EqPath(protectedPath)))?protectedPath:dir;
+ }
+ internal static void CheckRuntimeDestination(string dir,string runtime,string priorRuntime){
+   if(Eq(dir,runtime))return;
+   Safety.CheckAncestors(runtime);
+   // A previous MSI-owned location can be repaired. Reject unrelated pre-existing content.
+   if(Directory.Exists(runtime)&&Directory.EnumerateFileSystemEntries(runtime).Any()&&(String.IsNullOrEmpty(priorRuntime)||!Eq(EqPath(priorRuntime),EqPath(runtime))))throw new IOException("Защищённая папка уже содержит чужие файлы.");
  }
 #if SENSOR_ADDON
  async Task RemoveSensor(){
@@ -124,8 +130,10 @@ internal sealed class Wizard:Form{
    try{
      string dir=CheckedDir(dest.Text.Trim(),prior);if(!String.IsNullOrEmpty(prior)&&!Eq(dir,EqPath(prior)))throw new IOException("Для смены папки уже установленной версии сначала удалите приложение в параметрах Windows. Сопряжение останется.");
      string risk=Safety.ParentRisk(dir);
-     var plan=ChooseInstall(dir,risk,lan.Checked,msg=>MessageBox.Show(this,msg,"PC Buddy: общая папка",MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)==DialogResult.Yes,msg=>MessageBox.Show(this,msg,"PC Buddy: предупреждение о сетевом доступе",MessageBoxButtons.YesNoCancel,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2));
-     if(plan==InstallPlan.Back){if(dest.Enabled)dest.Focus();return;}
+     string priorRuntime=ReadReg(Brand.RegKey,"RuntimePath");
+     string runtime=SelectRuntimeDirectory(dir,risk,priorRuntime);
+     CheckRuntimeDestination(dir,runtime,priorRuntime);
+     PublicHome approvedPublic=lan.Checked?visiblePublic:null;
      if(Running()){MessageBox.Show(this,"Пульт уже запущен. В трее откройте его меню → Выход и снова нажмите «Установить». Установщик не остановит его принудительно.",Brand.Name);return;}
      string old=ReadReg(RunKey,RunName);
      if(startup.Checked&&!String.IsNullOrEmpty(old)&&!LegacyRun(old)&&!SameManagedRun(old,prior)&&!SameManagedRun(old,dir))throw new IOException("Автозапуск уже принадлежит другой копии. Снимите флажок или отключите старую запись.");
@@ -133,28 +141,29 @@ internal sealed class Wizard:Form{
      if(String.IsNullOrEmpty(prior)&&File.Exists(shortcut))throw new IOException("В меню Пуск уже есть одноимённый ярлык. Переименуйте его перед установкой.");
      if(desktop.Checked&&String.IsNullOrEmpty(prior)&&File.Exists(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),Brand.Name+".lnk")))throw new IOException("Одноимённый ярлык рабочего стола уже существует. Снимите флажок.");
      busy=true;install.Enabled=choose.Enabled=cancel.Enabled=dest.Enabled=startup.Enabled=desktop.Enabled=lan.Enabled=false;info.Text="Идёт установка. Дождитесь завершения, прежде чем закрыть окно.";
-     bool d=desktop.Checked,a=startup.Checked,network=plan==InstallPlan.InstallWithRule;
+     bool d=desktop.Checked,a=startup.Checked,network=lan.Checked;
 #if SENSOR_ADDON
      bool wantSensor=sensor.Checked;sensor.Enabled=removeSensor.Enabled=false;
 #endif
-     using(var pathLock=Safety.Reserve(dir,risk)){
+     using(var pathLock=Safety.Reserve(dir,risk))
+     using(var runtimeLock=Eq(dir,runtime)?null:Safety.Reserve(runtime,"")){
      // Recheck target contents while ancestor and private destination handles are held.
      CheckedDir(dest.Text.Trim(),prior);
      if(!String.IsNullOrEmpty(prior)&&Directory.EnumerateFiles(dir).Any(p=>{string x=Path.GetFileName(p);return (x.StartsWith("PocketPCRemote.previous-",StringComparison.OrdinalIgnoreCase)&&x.EndsWith(".exe",StringComparison.OrdinalIgnoreCase))||(x.StartsWith("update-rejected-",StringComparison.OrdinalIgnoreCase)&&x.EndsWith(".txt",StringComparison.OrdinalIgnoreCase));}))
        throw new IOException("Старый MSI может удалить файлы PocketPCRemote.previous-*.exe или update-rejected-*.txt. Сохраните их вне папки установки и повторите. Мастер ничего не удалял.");
      if(!Eq(prior,RegisteredInstall(ReadReg(Brand.RegKey,"Path"))))throw new IOException("Регистрация предыдущей установки изменилась. Откройте мастер заново.");
-     int msi=await Task.Run(()=>InstallReserved(dir,d,a));committed=true;
+     int msi=await Task.Run(()=>InstallAt(dir,runtime,d,a));committed=true;
      if(msi==3010){MessageBox.Show(this,"Windows Installer принял обновление. Для завершения перезагрузите Windows. Программа, правило сети и дополнительные компоненты сейчас не запускались.",Brand.Name,MessageBoxButtons.OK,MessageBoxIcon.Information);busy=false;Close();return;}
-     VerifyInstalled(dir);RecoverReceipt(dir);
+     VerifyInstalled(dir);RecoverReceipt(dir);if(!Eq(dir,runtime)){VerifyInstalled(runtime);RecoverReceipt(runtime);}
      // An explicitly unchecked legacy startup preference should not start a second copy.
      if(!a&&LegacyRun(old)&&Eq(old,ReadReg(RunKey,RunName)))using(var rk=Registry.CurrentUser.OpenSubKey(RunKey,true)){if(rk!=null)rk.DeleteValue(RunName,false);}
-     string net=plan==InstallPlan.InstallWithoutRequestedRule?"\nДоступ телефона: правила брандмауэра не изменены. Windows может блокировать подключение.":"";
-     if(network){try{int ec=await Task.Run(()=>Firewall(dir));net=ec==0?"\nДоступ телефона в домашней сети настроен.":ec==12?"\nWindows относит сеть к общедоступным. Правила не изменены. Подключитесь к доверенной частной домашней сети и повторите настройку.":ec==11?"\nНастройка сети ещё выполняется. Дождитесь её завершения, прежде чем повторять.":"\nДоступ не подтверждён. См. Readme.txt в папке установки.";}catch{net="\nНастройка сети отменена или недоступна. См. Readme.txt.";}}
+     string net="";
+     if(network){try{int ec=await Task.Run(()=>approvedPublic==null?Firewall(runtime):PublicFirewall(runtime,approvedPublic));net=ec==13?"\nДоступ в общедоступной сети не подтверждён: проверьте сеть и повторите настройку. Профиль Windows не менялся.":ec==0?"\nДоступ телефона в домашней сети настроен.":ec==12?"\nWindows относит сеть к общедоступным. Правила не изменены. Подключитесь к доверенной частной домашней сети и повторите настройку.":ec==11?"\nНастройка сети ещё выполняется. Дождитесь её завершения, прежде чем повторять.":"\nДоступ не подтверждён. См. Readme.txt в папке установки.";}catch{net="\nНастройка сети отменена или недоступна. См. Readme.txt.";}}
 #if SENSOR_ADDON
      if(wantSensor){info.Text="Настройка дополнительного датчика…";try{int ec=await Task.Run(()=>SensorAddon.Run(false));net+="\n"+SensorAddon.Result(ec,false);}catch(Exception e){net+="\nДополнительный датчик не настроен: "+e.Message;}}
 #endif
      bool startNow=MessageBox.Show(this,"Установлено в:\n"+dir+net+"\n\nЗапустить приложение сейчас?",Brand.Name,MessageBoxButtons.YesNo,MessageBoxIcon.Information)==DialogResult.Yes;
-     if(startNow)Process.Start(new ProcessStartInfo(Path.Combine(dir,"PocketPCRemote.exe")){UseShellExecute=false,WorkingDirectory=dir});}busy=false;Close();
+     if(startNow)Process.Start(new ProcessStartInfo(Path.Combine(runtime,"PocketPCRemote.exe")){UseShellExecute=false,WorkingDirectory=runtime});}busy=false;Close();
    }catch(Exception e){busy=false;if(committed){MessageBox.Show(this,"Основная установка завершилась, но проверка файлов или один из следующих шагов не выполнен:\n"+e.Message+"\nПрограмма не запускалась автоматически. При необходимости повторно откройте полный мастер.",Brand.Name,MessageBoxButtons.OK,MessageBoxIcon.Warning);Close();return;}install.Enabled=choose.Enabled=cancel.Enabled=dest.Enabled=desktop.Enabled=lan.Enabled=true;
 #if SENSOR_ADDON
      sensor.Enabled=removeSensor.Enabled=true;
@@ -162,11 +171,11 @@ internal sealed class Wizard:Form{
      choose.Enabled=String.IsNullOrEmpty(prior);startup.Enabled=true;info.Text="Установка не завершена. Исправьте причину и попробуйте снова.";MessageBox.Show(this,e.Message,Brand.Name,MessageBoxButtons.OK,MessageBoxIcon.Warning);}
  }
  static void Install(string dir,bool desktop,bool startup){
-   using(var held=Safety.Reserve(dir,""))InstallReserved(dir,desktop,startup);
+   using(var held=Safety.Reserve(dir,""))InstallAt(dir,dir,desktop,startup);
  }
  [System.Runtime.InteropServices.DllImport("msi.dll",CharSet=System.Runtime.InteropServices.CharSet.Unicode,ExactSpelling=true)]
  static extern int MsiQueryProductStateW(string productCode);
- internal static string RepairFlags(int state){return state==5?" REINSTALL=Core REINSTALLMODE=vamus":"";}
+ internal static string RepairFlags(int state){return state==5?" REINSTALL=ALL REINSTALLMODE=vamus":"";}
  [System.Runtime.InteropServices.DllImport("msi.dll",CharSet=System.Runtime.InteropServices.CharSet.Unicode,ExactSpelling=true)]
  static extern uint MsiEnumRelatedProductsW(string family,uint reserved,uint index,StringBuilder code);
  [System.Runtime.InteropServices.DllImport("msi.dll",CharSet=System.Runtime.InteropServices.CharSet.Unicode,ExactSpelling=true)]
@@ -190,11 +199,11 @@ internal sealed class Wizard:Form{
    var v=FileVersionInfo.GetVersionInfo(path);var actual=new Version(v.FileMajorPart,v.FileMinorPart,v.FileBuildPart);
    if(actual.CompareTo(new Version(Brand.Version))>0)throw new IOException("На ПК уже работает более новая версия PC Buddy ("+actual+"). Этот мастер "+Brand.Version+" её не заменит. Скачайте полный установщик версии "+actual+" или новее.");
  }
- static int InstallReserved(string dir,bool desktop,bool startup){
-   string msi=CachePayload();string app=Path.Combine(Environment.SystemDirectory,"msiexec.exe");string features="Core"+(desktop?",Desktop":"")+(startup?",Startup":"");
+ static int InstallAt(string dir,string runtime,bool desktop,bool startup){
+   string msi=CachePayload();string app=Path.Combine(Environment.SystemDirectory,"msiexec.exe");bool separated=!Eq(dir,runtime);string features="Core"+(separated?",ProtectedRuntime":"")+(desktop?",Desktop":"")+(startup?",Startup":"");
    // REMOVE optional features explicitly during maintenance only after checking product installation state.
-   string args="/i "+Quote(msi)+(Brand.Fixture?" /qn":" /passive")+" /norestart INSTALLDIR="+Quote(dir)+" ADDLOCAL="+features+RepairFlags(MsiQueryProductStateW(Brand.ProductCode));
-   if(!String.IsNullOrEmpty(RegisteredInstall(ReadReg(Brand.RegKey,"Path")))){RejectDowngrade(dir);string rem=(!desktop?"Desktop":"")+(!desktop&&!startup?",":"")+(!startup?"Startup":"");if(rem.Length>0)args+=" REMOVE="+rem;}var p=Process.Start(new ProcessStartInfo(app,args){UseShellExecute=false});p.WaitForExit();int n=p.ExitCode;p.Dispose();
+   string args="/i "+Quote(msi)+(Brand.Fixture?" /qn":" /passive")+" /norestart INSTALLDIR="+Quote(dir)+" RUNTIMEDIR="+Quote(runtime)+" ADDLOCAL="+features+RepairFlags(MsiQueryProductStateW(Brand.ProductCode));
+   if(!String.IsNullOrEmpty(RegisteredInstall(ReadReg(Brand.RegKey,"Path")))){RejectDowngrade(dir);if(separated)RejectDowngrade(runtime);string rem=(!desktop?"Desktop":"")+(!desktop&&!startup?",":"")+(!startup?"Startup":"");if(!separated)rem+=(rem.Length>0?",":"")+"ProtectedRuntime";if(rem.Length>0)args+=" REMOVE="+rem;}var p=Process.Start(new ProcessStartInfo(app,args){UseShellExecute=false});p.WaitForExit();int n=p.ExitCode;p.Dispose();
    return MsiResult(n);
  }
  internal static int MsiResult(int n){
@@ -222,12 +231,110 @@ internal sealed class Wizard:Form{
    File.Delete(j);
  }
  static bool IsFixtureBuild(){return Brand.Fixture;}
+ sealed class PublicHome {
+  internal string Scope,Ip,Network,Cidr;
+  internal static PublicHome Parse(string s){
+   if(s==null||s.Length>768)return null;
+   var m=System.Text.RegularExpressions.Regex.Match(s.TrimEnd('\r','\n'),@"\A([a-f0-9]{32}:[a-f0-9]{32}:([0-9.]{7,15}/(?:1[6-9]|2[0-9]|30)):[0-9.]{7,15}) ([0-9.]{7,15}) ([a-zA-Z0-9+/=]{0,512})\z");
+   if(!m.Success)return null;
+   string label=Encoding.UTF8.GetString(Convert.FromBase64String(m.Groups[4].Value));
+   label=new string(label.Where(c=>Char.IsLetterOrDigit(c)||c==' '||c=='-'||c=='_').Take(32).ToArray()).Trim();
+   return new PublicHome{Scope=m.Groups[1].Value,Ip=m.Groups[3].Value,Cidr=m.Groups[2].Value,Network=label.Length==0?"Ethernet":label};
+  }
+ }
+ PublicHome visiblePublic;
+ async Task ShowNetwork(){
+  if(IsFixtureBuild()||Environment.GetCommandLineArgs().Length!=1)return;
+  string originalInfo=info.Text;bool found=false;
+  // Never allow a Private opt-in to be submitted before the Public probe finishes.
+  // The probe is read-only and has a bounded timeout.
+  lan.Checked=false;lan.Enabled=false;install.Enabled=false;
+  info.Text="Определение текущей домашней сети…";
+  try{
+   var home=await Task.Run(()=>DiscoverPublic());
+   if(home==null||busy||IsDisposed)return;
+   // An already selected Private action must never turn into Public consent.
+   lan.Checked=false;visiblePublic=home;found=true;
+   lan.Text="Разрешить телефон в общедоступной сети «"+home.Network+"» (UAC)";
+   info.Text="Только эта домашняя сеть Ethernet: "+home.Cidr+", адрес ПК "+home.Ip+". В чужой сети не включайте. Профиль Windows не изменится.";
+  }catch{/* Unknown network: original Private-only path remains fail-closed. */}
+  finally{if(!busy&&!IsDisposed){if(!found)info.Text=originalInfo;lan.Enabled=true;install.Enabled=true;}}
+ }
+ static string Script(string name){return Encoding.UTF8.GetString(Embedded(name)).TrimStart('\uFEFF');}
+ static string PowerShell{get{return Path.Combine(Environment.SystemDirectory,@"WindowsPowerShell\v1.0\powershell.exe");}}
+ // All scripts are fixed installer resources. Transport their UTF-8 bytes directly (one
+ // encoding layer) to stay within CreateProcess's command-line limit for long paths.
+ static string ScriptArgs(string code){
+  var b=Convert.ToBase64String(Encoding.UTF8.GetBytes(code));
+  var args="-NoLogo -NoProfile -NonInteractive -Command \"& ([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('"+b+"'))))\"";
+  if(args.Length+PowerShell.Length>32000)throw new IOException("Слишком длинная команда настройки сети.");return args;
+ }
+ static string SystemModules{get{return "$ErrorActionPreference='Stop'\n$env:PSModulePath=[IO.Path]::Combine([Environment]::SystemDirectory,'WindowsPowerShell\\v1.0\\Modules')\n";}}
+ static string RunReadOnly(ProcessStartInfo psi){
+  psi.UseShellExecute=false;psi.RedirectStandardOutput=true;psi.CreateNoWindow=true;
+  using(var p=Process.Start(psi)){
+   var read=p.StandardOutput.ReadToEndAsync();
+   if(!p.WaitForExit(15000)){try{p.Kill();}catch{}return null;}
+   return p.ExitCode==0&&read.Wait(1000)?read.Result:null;
+  }
+ }
+ static PublicHome DiscoverPublic(){
+  // Native IP Helper/NLM matches the server's discovery logic. Unlike CIM/WinRT this
+  // can run successfully in a standard user process with restricted management access.
+  byte[] data;
+  using(var compressed=new MemoryStream(Embedded("NetworkProbe.gz")))
+  using(var gzip=new System.IO.Compression.GZipStream(compressed,System.IO.Compression.CompressionMode.Decompress))
+  using(var output=new MemoryStream()){gzip.CopyTo(output);data=output.ToArray();}
+  if(data.Length<1||data.Length>64L*1024*1024||!Eq(Hash(data),Brand.MainSha256))return null;
+  string dir=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"PocketPCRemoteInstaller","Probe",Brand.MainSha256.Substring(0,20));
+  using(var held=Safety.Reserve(dir,"")){
+   string probe=Path.Combine(dir,"NetworkProbe.exe");
+   if(!File.Exists(probe)){using(var file=new FileStream(probe,FileMode.CreateNew,FileAccess.Write,FileShare.None)){file.Write(data,0,data.Length);file.Flush(true);}}
+   if((File.GetAttributes(probe)&FileAttributes.ReparsePoint)!=0)return null;
+   using(var file=new FileStream(probe,FileMode.Open,FileAccess.Read,FileShare.Read))
+   using(var sha=SHA256.Create()){
+    if(file.Length!=data.Length||!Eq(BitConverter.ToString(sha.ComputeHash(file)).Replace("-",""),Brand.MainSha256))return null;
+    string result=RunReadOnly(new ProcessStartInfo(probe,"--inspect-public-home"){WorkingDirectory=dir});
+    return result==null?null:PublicHome.Parse(result.TrimEnd('\r','\n')+" ");
+   }
+  }
+ }
+ static string TargetVars(string exe){return "$Target=[Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('"+Convert.ToBase64String(Encoding.Unicode.GetBytes(exe))+"'))\n$ExpectedSha256='"+Brand.MainSha256+"'\n";}
  static int Firewall(string dir){
-   if(IsFixtureBuild())throw new InvalidOperationException("QA setup cannot change firewall rules.");
-   // Administrative elevation is reserved for the fixed, embedded firewall operation only.
-   string exe=Path.Combine(dir,"PocketPCRemote.exe"),b64=Convert.ToBase64String(Encoding.Unicode.GetBytes(exe));
-   string cmd="$Target=[Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('"+b64+"'))\n$ExpectedSha256='"+Brand.MainSha256+"'\n"+Encoding.UTF8.GetString(Embedded("Firewall.ps1")).TrimStart('\uFEFF');
-   string enc=Convert.ToBase64String(Encoding.Unicode.GetBytes(cmd));using(var p=Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,@"WindowsPowerShell\v1.0\powershell.exe"),"-NoLogo -NoProfile -NonInteractive -EncodedCommand "+enc){UseShellExecute=true,Verb="runas",WorkingDirectory=Environment.SystemDirectory,WindowStyle=ProcessWindowStyle.Hidden})){return p.WaitForExit(90000)?p.ExitCode:11;}
+  if(IsFixtureBuild())throw new InvalidOperationException("QA setup cannot change firewall rules.");
+  string src=SystemModules+TargetVars(Path.Combine(dir,"PocketPCRemote.exe"))+Script("FirewallPins.ps1")+"\n"+Script("Firewall.ps1");
+  using(var p=Process.Start(new ProcessStartInfo(PowerShell,ScriptArgs(src)){UseShellExecute=true,Verb="runas",WorkingDirectory=Environment.SystemDirectory,WindowStyle=ProcessWindowStyle.Hidden}))return p.WaitForExit(90000)?p.ExitCode:11;
+ }
+ static System.Threading.EventWaitHandle Signal(string name,System.Security.AccessControl.EventWaitHandleSecurity acl){
+  bool made;var ev=new System.Threading.EventWaitHandle(false,System.Threading.EventResetMode.ManualReset,name,out made,acl);if(!made){ev.Dispose();throw new IOException("Конфликт сеанса настройки сети.");}return ev;
+ }
+ static int PublicFirewall(string dir,PublicHome home){
+  if(IsFixtureBuild()||Safety.Elevated())throw new InvalidOperationException("Public setup requires the ordinary user.");
+  Safety.CheckAncestors(dir);
+  string exe=Path.Combine(dir,"PocketPCRemote.exe");
+  using(var locked=new FileStream(exe,FileMode.Open,FileAccess.Read,FileShare.Read))
+  using(var hash=SHA256.Create())
+  using(var identity=System.Security.Principal.WindowsIdentity.GetCurrent()){
+   if(!Eq(BitConverter.ToString(hash.ComputeHash(locked)).Replace("-",""),Brand.MainSha256))return 13;
+   var current=RunReadOnly(new ProcessStartInfo(exe,"--inspect-public-home"){WorkingDirectory=dir});
+   if(current==null||current.TrimEnd('\r','\n')!=home.Scope+" "+home.Ip)return 13;
+   string token=@"Local\PCBuddyPublic-"+Guid.NewGuid().ToString("N");var acl=new System.Security.AccessControl.EventWaitHandleSecurity();
+   foreach(var who in new[]{identity.User,new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.BuiltinAdministratorsSid,null),new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.LocalSystemSid,null)})
+    acl.AddAccessRule(new System.Security.AccessControl.EventWaitHandleAccessRule(who,System.Security.AccessControl.EventWaitHandleRights.FullControl,System.Security.AccessControl.AccessControlType.Allow));
+   using(var ready=Signal(token+"R",acl))using(var yes=Signal(token+"Y",acl))using(var no=Signal(token+"N",acl)){
+    string src=SystemModules+TargetVars(exe)+"$GrantScope='"+home.Scope+"';$GrantIp='"+home.Ip+"';$OwnerSid='"+identity.User.Value+"';$Token='"+token+"'\n"+Script("FirewallPins.ps1")+"\n"+Script("PublicNetwork.ps1")+"\n"+Script("PublicFirewall.ps1")+"\n"+Script("PublicFirewallEntry.ps1");
+    using(var p=Process.Start(new ProcessStartInfo(PowerShell,ScriptArgs(src)){UseShellExecute=true,Verb="runas",WorkingDirectory=Environment.SystemDirectory,WindowStyle=ProcessWindowStyle.Hidden})){
+     bool acknowledged=false;
+     try{
+      var watch=Stopwatch.StartNew();
+      while(!ready.WaitOne(150)){if(p.HasExited||watch.ElapsedMilliseconds>60000)return 13;}
+      var result=RunReadOnly(new ProcessStartInfo(exe,"--authorize-public-home "+home.Scope+" "+home.Ip){WorkingDirectory=dir});
+      if(result==null)return 13;yes.Set();acknowledged=true;
+      return p.WaitForExit(10000)&&p.ExitCode==0?0:13;
+     }finally{if(!acknowledged){no.Set();p.WaitForExit(10000);}}
+    }
+   }
+  }
  }
  [STAThread] public static int Main(string[] args){
 #if SENSOR_ADDON

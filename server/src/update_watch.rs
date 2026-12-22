@@ -157,6 +157,10 @@ fn check() -> Result<Status> {
         page: source.publisher_page(),
     };
     classify(&m.version, env!("CARGO_PKG_VERSION"), || {
+        // A shared installation has two MSI-owned copies. Update both via the full installer.
+        if release::is_protected_runtime(&dir) {
+            return Ok(full());
+        }
         if release::previously_rejected(&dir, &m.windows.sha256)? {
             return Err("rolled_back".into());
         }
@@ -207,6 +211,9 @@ fn install(accepted: Offer) -> Result<Status> {
         version: m.version.clone(),
         page: source.publisher_page(),
     };
+    if is_protected_runtime(&dir) {
+        return Ok(full());
+    }
     let pins = match pin_update_path(&dir, &["PocketPCRemote.exe", "PocketPCRemoteUpdate.exe"]) {
         Ok(pins) => pins,
         Err(_) => return Ok(full()),

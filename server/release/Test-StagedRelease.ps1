@@ -1,4 +1,4 @@
-﻿# Offline functional check using a fresh temporary copy, never the running installation.
+# Offline functional check using a fresh temporary copy, never the running installation.
 [CmdletBinding()]param([Parameter(Mandatory)][string]$Feed,[Parameter(Mandatory)][string]$Updater,[string]$ScratchRoot=[IO.Path]::GetTempPath())
 $ErrorActionPreference='Stop'
 $Feed=(Resolve-Path -LiteralPath $Feed).Path
@@ -62,6 +62,21 @@ if(!$refused){throw 'Historical mixed baseline was accepted'};Write-Output 'PASS
 $meta=@{version='1.2.0';version_code=3};AssertPreviousApk $meta $actual $actual '1.2.3' 6
 $refused=$false;try{AssertPreviousApk $meta $actual $actual '1.2.0' 3}catch{$refused=$_.Exception.Message -like 'New version must exceed actual prior APK*'}
 if(!$refused){throw 'Actual previous version could be reused'};Write-Output 'PASS: actual previous APK version/code must both increase'
+# The one-time recovery does not give generic permission to change Android signing identities.
+$baseline=@{version='1.2.4';version_code=7}
+$oldApk=@{package='ru.pocketpc.remote';version='1.2.4';code=7;certificate='2bb42abcff90e1ca5601ac744732ef6225158929187988540618e5e5a1b4fc74'}
+$newApk=@{package='ru.pocketpc.remote';version='1.2.5';code=8;certificate=('b'*64)}
+function ExpectRefusal([scriptblock]$check,[string]$name){$refused=$false;try{& $check}catch{$refused=$true};if(!$refused){throw "Accepted forbidden transition: $name"};Write-Output "PASS: $name"}
+ExpectRefusal {AssertPreviousApk $baseline $oldApk $newApk '1.2.5' 8} 'different Android signer refused by default'
+AssertPreviousApk $baseline $oldApk $newApk '1.2.5' 8 ('b'*64)
+Write-Output 'PASS: explicit one-time reinstall consent accepts only the new verified signer'
+ExpectRefusal {AssertPreviousApk $baseline $oldApk $newApk '1.2.5' 8 ('c'*64)} 'wrong new signer refused'
+ExpectRefusal {AssertPreviousApk $baseline $oldApk $newApk '1.2.6' 9 ('b'*64)} 'reinstall override cannot apply to later release'
+$wrongOld=$oldApk.Clone();$wrongOld.certificate='d'*64
+ExpectRefusal {AssertPreviousApk $baseline $wrongOld $newApk '1.2.5' 8 ('b'*64)} 'unknown old signer refused'
+$next=@{package='ru.pocketpc.remote';version='1.2.6';code=9;certificate=('b'*64)}
+AssertPreviousApk @{version='1.2.5';version_code=8} $newApk $next '1.2.6' 9
+Write-Output 'PASS: future new-key releases use ordinary signer continuity'
 # Remove only this script's fixed names and known hash-derived files from its unique temporary copy.
 foreach($path in @($file,(Join-Path $assets ($payload.windows.sha256+'.exe')),$latest,(Join-Path $base 'release-feed.txt'),$exe)){[IO.File]::Delete($path)}
 [IO.Directory]::Delete($assets,$false);[IO.Directory]::Delete($base,$false)

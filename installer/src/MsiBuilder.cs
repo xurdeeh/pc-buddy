@@ -55,13 +55,13 @@ internal static class MsiBuilder {
      foreach(var p in new Dictionary<uint,int>{{14,500},{15,10},{19,2}})Ok(MsiSummaryInfoSetPropertyW(s,p.Key,3,p.Value,IntPtr.Zero,null),"summary flags");
      Ok(MsiSummaryInfoPersist(s),"summary persist");
    }finally{MsiCloseHandle(s);}
-   Table("Property","Property|Value","s72|l0","Property",Row("ProductCode",product),Row("ProductVersion",version),Row("ProductLanguage","1049"),Row("ProductName",productName),Row("Manufacturer",productName),Row("UpgradeCode",upgrade),Row("ARPPRODUCTICON","AppIcon"),Row("ARPNOMODIFY","1"),Row("ARPNOREPAIR","1"),Row("MSIRESTARTMANAGERCONTROL","Disable"),Row("REBOOT","ReallySuppress"),Row("SecureCustomProperties","OLDPRODUCTS;NEWERPRODUCTS;INSTALLDIR"),Row("INSTALLLEVEL","1"));
-   Table("Directory","Directory|Directory_Parent|DefaultDir","s72|S72|l255","Directory",Row("TARGETDIR","","SourceDir"),Row("LocalAppDataFolder","TARGETDIR","."),Row("AppPrograms","LocalAppDataFolder","Programs"),Row("INSTALLDIR","AppPrograms","POCKETPC|PocketPCRemote"),Row("ProgramMenuFolder","TARGETDIR","."),Row("DesktopFolder","TARGETDIR","."));
-   Table("Feature","Feature|Feature_Parent|Title|Description|Display|Level|Directory_|Attributes","s38|S38|L64|L255|I2|i2|S72|i2","Feature",Row("Core","",productName,"","1","1","INSTALLDIR","0"),Row("Desktop","","Ярлык на рабочем столе","","2","200","DesktopFolder","0"),Row("Startup","","Запускать с Windows","","3","200","INSTALLDIR","0"));
+   Table("Property","Property|Value","s72|l0","Property",Row("ProductCode",product),Row("ProductVersion",version),Row("ProductLanguage","1049"),Row("ProductName",productName),Row("Manufacturer",productName),Row("UpgradeCode",upgrade),Row("ARPPRODUCTICON","AppIcon"),Row("ARPNOMODIFY","1"),Row("ARPNOREPAIR","1"),Row("MSIRESTARTMANAGERCONTROL","Disable"),Row("REBOOT","ReallySuppress"),Row("SecureCustomProperties","OLDPRODUCTS;NEWERPRODUCTS;INSTALLDIR;RUNTIMEDIR"),Row("INSTALLLEVEL","1"));
+   Table("Directory","Directory|Directory_Parent|DefaultDir","s72|S72|l255","Directory",Row("TARGETDIR","","SourceDir"),Row("LocalAppDataFolder","TARGETDIR","."),Row("AppPrograms","LocalAppDataFolder","Programs"),Row("INSTALLDIR","AppPrograms","POCKETPC|PocketPCRemote"),Row("RUNTIMEDIR","INSTALLDIR","."),Row("ProgramMenuFolder","TARGETDIR","."),Row("DesktopFolder","TARGETDIR","."));
+   Table("Feature","Feature|Feature_Parent|Title|Description|Display|Level|Directory_|Attributes","s38|S38|L64|L255|I2|i2|S72|i2","Feature",Row("Core","",productName,"","1","1","INSTALLDIR","0"),Row("ProtectedRuntime","","Protected runtime","","0","200","RUNTIMEDIR","0"),Row("Desktop","","Ярлык на рабочем столе","","2","200","DesktopFolder","0"),Row("Startup","","Запускать с Windows","","3","200","INSTALLDIR","0"));
    List<string> components=new List<string>(),files=new List<string>(),fcs=new List<string>();
-   string[][] entries={new[]{"AppExe","PocketPCRemote.exe","POCKETPC.EXE"},new[]{"UpdateExe","PocketPCRemoteUpdate.exe","PCUPDATE.EXE"},new[]{"Notices","ThirdParty-Licenses.zip","LICENSES.ZIP"},new[]{"Guide","Readme.txt","README.TXT"}};
+   string[][] entries={new[]{"AppExe","PocketPCRemote.exe","POCKETPC.EXE"},new[]{"UpdateExe","PocketPCRemoteUpdate.exe","PCUPDATE.EXE"},new[]{"Notices","ThirdParty-Licenses.zip","LICENSES.ZIP"},new[]{"Guide","Readme.txt","README.TXT"},new[]{"RuntimeExe","PocketPCRemote.exe","POCKETPC.EXE"},new[]{"RuntimeUpdate","PocketPCRemoteUpdate.exe","PCUPDATE.EXE"}};
    for(int i=0;i<entries.Length;i++){
-     var e=entries[i];string cmp="C"+e[0];components.Add(Row(cmp,Id(cmp),"INSTALLDIR","256","",e[0]));
+     var e=entries[i];string cmp="C"+e[0];bool runtime=e[0].StartsWith("Runtime",StringComparison.Ordinal);components.Add(Row(cmp,Id(cmp),runtime?"RUNTIMEDIR":"INSTALLDIR","256","",e[0]));
      string filePath=Path.Combine(working,e[1]),fileVersion="";
      if(e[1].EndsWith(".exe",StringComparison.OrdinalIgnoreCase)){
        var v=System.Diagnostics.FileVersionInfo.GetVersionInfo(filePath);
@@ -69,7 +69,7 @@ internal static class MsiBuilder {
        fileVersion=String.Format("{0}.{1}.{2}.{3}",v.FileMajorPart,v.FileMinorPart,v.FileBuildPart,v.FilePrivatePart);
      }
      files.Add(Row(e[0],cmp,e[2]+"|"+e[1],new FileInfo(filePath).Length.ToString(),fileVersion,"","512",(i+1).ToString()));
-     fcs.Add(Row("Core",cmp));
+     fcs.Add(Row(runtime?"ProtectedRuntime":"Core",cmp));
    }
    components.Add(Row("CSetup",Id("CSetup"),"INSTALLDIR","260","","InstallPath"));
    components.Add(Row("CDesktop",Id("CDesktop"),"DesktopFolder","260","","DesktopMarker"));
@@ -78,8 +78,8 @@ internal static class MsiBuilder {
    Table("Component","Component|ComponentId|Directory_|Attributes|Condition|KeyPath","s72|S38|s72|i2|S255|S72","Component",components.ToArray());
    Table("FeatureComponents","Feature_|Component_","s38|s72","Feature_|Component_",fcs.ToArray());
    Table("File","File|Component_|FileName|FileSize|Version|Language|Attributes|Sequence","s72|s72|l255|i4|S72|S20|I2|i4","File",files.ToArray());
-   Table("Registry","Registry|Root|Key|Name|Value|Component_","s72|i2|l255|L255|L0|s72","Registry",Row("InstallPath","1",reg,"Path","[INSTALLDIR]","CSetup"),Row("DesktopMarker","1",reg,"Desktop","1","CDesktop"),Row("RunValue","1",mode=="test"?reg:@"Software\Microsoft\Windows\CurrentVersion\Run",mode=="test"?"TestRun":"PocketPCRemote_HomeTray","\"[#AppExe]\" --background","CRun"));
-   Table("Shortcut","Shortcut|Directory_|Name|Component_|Target|Arguments|Description|Hotkey|Icon_|IconIndex|ShowCmd|WkDir","s72|s72|l128|s72|s72|S255|L255|I2|S72|I2|I2|S72","Shortcut",Row("StartLink","ProgramMenuFolder","POCKETPC|"+productName,"CSetup","[#AppExe]","","Управление компьютером с телефона","","AppIcon","0","1","INSTALLDIR"),Row("DesktopLink","DesktopFolder","POCKETPC|"+productName,"CDesktop","[#AppExe]","","Управление компьютером с телефона","","AppIcon","0","1","INSTALLDIR"));
+   Table("Registry","Registry|Root|Key|Name|Value|Component_","s72|i2|l255|L255|L0|s72","Registry",Row("InstallPath","1",reg,"Path","[INSTALLDIR]","CSetup"),Row("RuntimePath","1",reg,"RuntimePath","[RUNTIMEDIR]","CSetup"),Row("DesktopMarker","1",reg,"Desktop","1","CDesktop"),Row("RunValue","1",mode=="test"?reg:@"Software\Microsoft\Windows\CurrentVersion\Run",mode=="test"?"TestRun":"PocketPCRemote_HomeTray","\"[RUNTIMEDIR]PocketPCRemote.exe\" --background","CRun"));
+   Table("Shortcut","Shortcut|Directory_|Name|Component_|Target|Arguments|Description|Hotkey|Icon_|IconIndex|ShowCmd|WkDir","s72|s72|l128|s72|s72|S255|L255|I2|S72|I2|I2|S72","Shortcut",Row("StartLink","ProgramMenuFolder","POCKETPC|"+productName,"CSetup","[RUNTIMEDIR]PocketPCRemote.exe","","Управление компьютером с телефона","","AppIcon","0","1","RUNTIMEDIR"),Row("DesktopLink","DesktopFolder","POCKETPC|"+productName,"CDesktop","[RUNTIMEDIR]PocketPCRemote.exe","","Управление компьютером с телефона","","AppIcon","0","1","RUNTIMEDIR"));
    // Never glob user files on uninstall. The updater removes only its own receipted backup.
    Table("Media","DiskId|LastSequence|DiskPrompt|Cabinet|VolumeLabel|Source","i2|i4|L64|S255|S32|S72","DiskId",Row("1",entries.Length.ToString(),"","#payload.cab","",""));
    Table("Icon","Name|Data","s72|v0","Name"); Stream("Icon","AppIcon",Path.Combine(working,"App.ico"));

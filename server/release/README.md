@@ -21,14 +21,14 @@
 $previousFeed = '<каталог предыдущего проверенного signed feed>'
 $buildTools = Join-Path $env:ANDROID_HOME 'build-tools\35.0.0'
 $releaseArgs = @{
- Version = '1.2.4'; AndroidVersionCode = 7
+ Version = '1.2.5'; AndroidVersionCode = 8
  WindowsExe = '.\target-public\release\pocket-pc-remote.exe'
  Updater = '.\target-public\release\PocketPCRemoteUpdate.exe'
- AndroidApk = '..\dist\PC-Buddy-Android-1.2.4.apk'
- Setup = '..\dist\PC-Buddy-Setup-1.2.4-x64.exe'
+ AndroidApk = '..\dist\PC-Buddy-Android-1.2.5.apk'
+ Setup = '..\dist\PC-Buddy-Setup-1.2.5-x64.exe'
  Sensor = '..\sensor-helper\dist\PC-Buddy-Sensor-Setup.exe'
  AndroidBuildTools = $buildTools; Feed = '..\dist\public-feed'
- PreviousFeed = $previousFeed; MinimumHelperVersion = '1.2.4'; RequireFullInstaller = $true
+ PreviousFeed = $previousFeed; MinimumHelperVersion = '1.2.5'; RequireFullInstaller = $true
 }
 # Проверка без открытия production key.
 .\release\Publish-Release.ps1 @releaseArgs -ValidateOnly
@@ -63,3 +63,9 @@ $releaseArgs = @{
 **Совместимость миграции 1.2.2 → 1.2.3:** прежний помощник ещё не понимает индекс полного установщика и может заменить только main EXE. Новый main обнаружит прежний helper и предложит полный мастер, сохраняя работу и настройки. Для публичного перехода отдельно согласуйте способ раздачи legacy-клиентам; не обещайте обновление всех компонентов только через старый канал.
 
 **Переход 1.2.3 → 1.2.4:** полный установщик обновляет помощник, который теперь требует именно показанную и подтверждённую версию и SHA-256. В подписанном индексе этого перехода необходимо указать -RequireFullInstaller и -MinimumHelperVersion 1.2.4. Последующие main-only выпуски могут использовать помощник 1.2.4, если его контракт не меняется.
+
+### Android 1.2.5: одноразовая переустановка после утраты прежнего ключа
+
+При подтверждённой утрате исходного Android-ключа владелец создаёт новый ключ отдельно от исходников, сохраняет зашифрованную резервную копию и отдельно надёжный пароль. Используется тот же package ID `ru.pocketpc.remote`. Android не может установить новый сертификат поверх прежнего: пользователю необходима ручная переустановка, а локальные настройки телефона и сопряжение возможно потребуется восстановить. Старый клиент не должен принимать APK с другой подписью. Ключ подписания манифестов Windows/Android не меняется.
+
+Только для перехода 1.2.4 (7) → 1.2.5 (8) `Publish-Release.ps1` принимает параметр `-AndroidReinstallSigner <SHA-256 нового проверенного Android-сертификата>` вместе с `-PreviousFeed` и `-RequireFullInstaller`. Старый подписанный манифест и фактический APK 1.2.4 проверяются, обе идентичности сравниваются, версия должна возрастать. После 1.2.5 применяется обычное обязательное совпадение Android-сертификатов; использовать параметр восстановления для более позднего релиза нельзя. Перед публикацией убедиться в реальной установке нового APK и предупредить пользователей об обязательной переустановке. Никаких закрытых ключей или паролей в репозитории и релизе.

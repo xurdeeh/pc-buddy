@@ -5,6 +5,7 @@ $VerbosePreference='Continue'
 $root=[IO.Path]::Combine([IO.Path]::GetTempPath(),('pcbuddy-fw-guard-'+[guid]::NewGuid().ToString('N')))
 $owned=$false;$linkCreated=$false
 $fw=(Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\src\Firewall.ps1')).Path
+. (Join-Path $PSScriptRoot '..\src\FirewallPins.ps1')
 $dir=Join-Path $root 'folder with spaces'
 $file=Join-Path $dir 'PocketPCRemote.exe';$wrong=Join-Path $dir 'Other.exe'
 $link=Join-Path $root 'alias'

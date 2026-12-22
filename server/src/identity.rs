@@ -310,26 +310,27 @@ fn check_pinned_scope(
         let saved = dpapi(&b, false)?;
         if home.map(str::as_bytes) != Some(saved.as_slice()) {
             crate::lan::Lan::canonical_scope(&saved).ok_or_else(bad)?;
-            return Err(crate::lan::DiscoveryError::Waiting("Другая сеть или адаптер. Вернитесь в прежнюю домашнюю сеть. Только если хотите заменить сопряжение в этой частной сети, запустите --reset-pairing."));
+            return Err(crate::lan::DiscoveryError::Waiting("Другая сеть или адаптер. Вернитесь в прежнюю домашнюю сеть. Перенос сопряжения через --reset-pairing разрешён только в частной сети Windows."));
         }
     }
 
     Ok(scope_exists)
 }
-fn load_scoped(
-    dir: &Path,
-    ip: Ipv4Addr,
-    rotate: bool,
-    home: Option<&str>,
-    clock: i64,
-) -> Result<Loaded, String> {
-    fs::create_dir_all(dir).map_err(|_| "Не удалось создать папку профиля.")?;
-    let meta = fs::symlink_metadata(dir).map_err(|_| "Не удалось проверить папку профиля.")?;
+// Keep network preference writes serialized with home pin/identity migration.
+fn check_directory(dir: &Path) -> Result<bool, String> {
     use std::os::windows::fs::MetadataExt;
-    if !meta.is_dir() || meta.file_attributes() & 0x400 != 0 {
-        return Err("Папка профиля не должна быть перенаправлением.".into());
+    match fs::symlink_metadata(dir) {
+        Ok(m) if m.is_dir() && m.file_attributes() & 0x400 == 0 => Ok(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        _ => Err("Папка профиля недоступна или является перенаправлением.".into()),
     }
-    let guard = OpenOptions::new()
+}
+fn profile_lock(dir: &Path) -> Result<fs::File, String> {
+    fs::create_dir_all(dir).map_err(|_| "Не удалось создать папку профиля.")?;
+    if !check_directory(dir)? {
+        return Err("Не найдена папка профиля.".into());
+    }
+    OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
@@ -337,8 +338,153 @@ fn load_scoped(
         .share_mode(0)
         .custom_flags(FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(dir.join("pairing.lock"))
-        .map_err(|_| "Профиль занят или недоступен. Закрой другую копию сервера.".to_owned())?;
-    let _guard = guard;
+        .map_err(|_| "Профиль занят или недоступен. Закрой другую копию сервера.".to_owned())
+}
+
+const PUBLIC_FILE: &str = "public-home-consent.dpapi";
+// Domain separation: a copied home-network.dpapi must never count as a Public opt-in.
+const PUBLIC_SCHEMA: &str = "PCBuddy:public-home:v1:";
+const MAX_CONSENT_BLOB: usize = 4096;
+const NO_CONSENT: &str = "Общедоступная сеть. Чтобы подключить телефон дома, разрешите именно эту сеть в установщике PC Buddy.";
+
+fn consent_error() -> String {
+    "Разрешение для общедоступной сети недоступно или повреждено. Повторите настройку в установщике.".into()
+}
+fn consent_path_exists(file: &Path) -> Result<bool, String> {
+    use std::os::windows::fs::MetadataExt;
+    match fs::symlink_metadata(file) {
+        Ok(m) if m.is_file() && m.file_attributes() & 0x400 == 0 => Ok(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        _ => Err(consent_error()),
+    }
+}
+fn consent_for(dir: &Path, home: &str, ip: Ipv4Addr) -> Result<(), crate::lan::DiscoveryError> {
+    use crate::lan::DiscoveryError::Waiting;
+    if !check_directory(dir)? {
+        return Err(Waiting(NO_CONSENT));
+    }
+    let file = dir.join(PUBLIC_FILE);
+    if !consent_path_exists(&file)? {
+        return Err(Waiting(NO_CONSENT));
+    }
+    let mut blob = Vec::new();
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&file)
+        .and_then(|f| f.take((MAX_CONSENT_BLOB + 1) as u64).read_to_end(&mut blob))
+        .map_err(|_| consent_error())?;
+    if blob.is_empty() || blob.len() > MAX_CONSENT_BLOB {
+        return Err(consent_error().into());
+    }
+    // Reopen and compare all sealed bytes on *every* Public request. Deletion, corruption,
+    // substitution and replacement cannot reuse a stale decision; unchanged bytes need not
+    // invoke the DPAPI service for every metrics poll. No pairing material is cached here.
+    use std::sync::Mutex;
+    type ConsentCache = Option<(Vec<u8>, String, Ipv4Addr)>;
+    static LAST: Mutex<ConsentCache> = Mutex::new(None);
+    let mut cache = LAST.lock().map_err(|_| consent_error())?;
+    let allowed = match cache.as_ref() {
+        Some((sealed, scope, saved_ip)) if *sealed == blob => scope == home && *saved_ip == ip,
+        _ => {
+            let plain = dpapi(&blob, false).map_err(|_| consent_error())?;
+            let rest = plain
+                .strip_prefix(PUBLIC_SCHEMA.as_bytes())
+                .ok_or_else(consent_error)?;
+            let (scope, addr) = std::str::from_utf8(rest)
+                .ok()
+                .and_then(|v| v.split_once(' '))
+                .ok_or_else(consent_error)?;
+            crate::lan::Lan::canonical_scope(scope.as_bytes()).ok_or_else(consent_error)?;
+            let saved_ip: Ipv4Addr = addr.parse().map_err(|_| consent_error())?;
+            if saved_ip.to_string() != addr {
+                return Err(consent_error().into());
+            }
+            let matches = scope == home && saved_ip == ip;
+            *cache = Some((blob, scope.to_owned(), saved_ip));
+            matches
+        }
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err(Waiting("Сеть или адрес ПК изменились. Для доступа с телефона повторите настройку общедоступной сети в установщике."))
+    }
+}
+pub fn require_public_consent(lan: crate::lan::Lan) -> Result<(), crate::lan::DiscoveryError> {
+    let home = lan.scope_key().ok_or_else(consent_error)?;
+    consent_for(&local_dir()?, &home, lan.ip)
+}
+
+fn verify_public_target(lan: crate::lan::Lan, scope: &str, ip: Ipv4Addr) -> Result<(), String> {
+    if !lan.is_public() || lan.ip != ip || lan.scope_key().as_deref() != Some(scope) {
+        return Err("Сеть или адрес изменились. Повторите настройку в установщике.".into());
+    }
+    Ok(())
+}
+fn grant_consent(
+    dir: &Path,
+    scope: &str,
+    ip: Ipv4Addr,
+    current: impl FnOnce() -> Result<crate::lan::Lan, String>,
+) -> Result<(), String> {
+    let _guard = profile_lock(dir)?;
+    verify_public_target(current()?, scope, ip)?;
+    // No pairing creation, reset, credential access, or replacement of a different home.
+    check_pinned_scope(&dir.join("home-network.dpapi"), false, Some(scope))
+        .map_err(crate::lan::DiscoveryError::note)?;
+    let file = dir.join(PUBLIC_FILE);
+    let exists = consent_path_exists(&file)?;
+    persist(
+        dir,
+        &file,
+        format!("{PUBLIC_SCHEMA}{scope} {ip}").as_bytes(),
+        exists,
+    )
+}
+pub fn authorize_public(scope: &str, ip: Ipv4Addr) -> Result<(), String> {
+    crate::lan::Lan::canonical_scope(scope.as_bytes()).ok_or_else(consent_error)?;
+    let current = || crate::lan::inspect_public_home().map_err(crate::lan::DiscoveryError::note);
+    verify_public_target(current()?, scope, ip)?;
+    grant_consent(&local_dir()?, scope, ip, current)
+}
+fn revoke_consent(dir: &Path) -> Result<(), String> {
+    if check_directory(dir)? {
+        let _guard = profile_lock(dir)?;
+        let file = dir.join(PUBLIC_FILE);
+        if consent_path_exists(&file)? {
+            fs::remove_file(file).map_err(|_| consent_error())?;
+        }
+    }
+    Ok(())
+}
+pub fn revoke_public() -> Result<(), String> {
+    revoke_consent(&local_dir()?)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NetworkAccess {
+    Private,
+    ApprovedPublic,
+}
+
+fn load_scoped(
+    dir: &Path,
+    ip: Ipv4Addr,
+    rotate: bool,
+    home: Option<&str>,
+    access: NetworkAccess,
+    clock: i64,
+) -> Result<Loaded, String> {
+    use std::os::windows::fs::MetadataExt;
+    let _guard = profile_lock(dir)?;
+    let allow_repin = access == NetworkAccess::Private;
+    if access == NetworkAccess::ApprovedPublic {
+        // Public: recheck the approval under the same lock as revoke/grant before creating
+        // or migrating pairing. An earlier successful discovery is not authorization here.
+        consent_for(dir, home.ok_or_else(consent_error)?, ip)
+            .map_err(crate::lan::DiscoveryError::note)?;
+    }
     let file = dir.join(FILENAME);
     let exists = match fs::symlink_metadata(&file) {
         Ok(m) => {
@@ -353,11 +499,11 @@ fn load_scoped(
     // Older versions reject unknown pairing fields. Pin the verified Windows home
     // separately so rollback to 1.2.2 can read an unchanged pairing.dpapi.
     let scope = dir.join("home-network.dpapi");
-    let scope_exists =
-        check_pinned_scope(&scope, rotate, home).map_err(crate::lan::DiscoveryError::note)?;
+    let scope_exists = check_pinned_scope(&scope, rotate && allow_repin, home)
+        .map_err(crate::lan::DiscoveryError::note)?;
     let save_scope = || -> Result<(), String> {
         if let Some(h) = home {
-            if !scope_exists || rotate {
+            if !scope_exists || (rotate && allow_repin) {
                 persist(dir, &scope, h.as_bytes(), scope_exists)?
             }
         }
@@ -418,7 +564,7 @@ fn load_scoped(
 }
 #[cfg(test)]
 fn load_at(dir: &Path, ip: Ipv4Addr, rotate: bool) -> Result<Identity, String> {
-    load_scoped(dir, ip, rotate, None, now()).map(|p| p.id)
+    load_scoped(dir, ip, rotate, None, NetworkAccess::Private, now()).map(|p| p.id)
 }
 fn local_dir() -> Result<PathBuf, String> {
     env::var_os("LOCALAPPDATA")
@@ -430,28 +576,111 @@ fn local_dir() -> Result<PathBuf, String> {
 /// Verify a persisted network pin before even opening a listener. Rechecked
 /// under the profile lock before any migration or credential rotation.
 pub fn before_bind(lan: crate::lan::Lan, rotate: bool) -> Result<(), crate::lan::DiscoveryError> {
-    use std::os::windows::fs::MetadataExt;
     let dir = local_dir()?;
-    match fs::symlink_metadata(&dir) {
-        Ok(m) if m.is_dir() && m.file_attributes() & 0x400 == 0 => (),
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        _ => return Err(bad().into()),
+    if !check_directory(&dir)? {
+        return Ok(());
     }
     let home = lan
         .scope_key()
         .ok_or("Не удалось подтвердить домашнюю сеть.")?;
-    check_pinned_scope(&dir.join("home-network.dpapi"), rotate, Some(&home)).map(|_| ())
+    check_pinned_scope(
+        &dir.join("home-network.dpapi"),
+        rotate && !lan.is_public(),
+        Some(&home),
+    )
+    .map(|_| ())
 }
 pub fn load_or_create(lan: crate::lan::Lan, rotate: bool) -> Result<Loaded, String> {
     let home = lan
         .scope_key()
         .ok_or("Не удалось подтвердить адрес, границы и профиль домашней сети.")?;
-    load_scoped(&local_dir()?, lan.ip, rotate, Some(&home), now())
+    let access = if lan.is_public() {
+        NetworkAccess::ApprovedPublic
+    } else {
+        NetworkAccess::Private
+    };
+    load_scoped(&local_dir()?, lan.ip, rotate, Some(&home), access, now())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn exact_public_opt_in_is_independent_of_pairing_and_revocable() {
+        let dir = env::temp_dir().join(format!(
+            "PCBuddyConsentTest-{}",
+            hex(&random::<12>().unwrap())
+        ));
+        struct Clean(PathBuf);
+        impl Drop for Clean {
+            fn drop(&mut self) {
+                for file in [PUBLIC_FILE, "home-network.dpapi", FILENAME] {
+                    let _ = fs::remove_file(self.0.join(file));
+                }
+                let _ = fs::remove_dir(&self.0);
+            }
+        }
+        let _dir = Clean(dir.clone());
+        let mut lan = crate::lan::Lan::fixture();
+        lan.profile = 19;
+        lan.adapter = 41;
+        let public = lan.public_fixture();
+        let home = public.scope_key().unwrap();
+        let mut other = public;
+        other.profile += 1;
+        let other_scope = other.scope_key().unwrap();
+        let mut new_ip = public;
+        new_ip.ip = Ipv4Addr::new(192, 168, 250, 42);
+        assert!(consent_for(&dir, &home, public.ip).unwrap_err().waiting());
+        assert!(!dir.exists());
+        fs::create_dir(&dir).unwrap();
+        let pinned = dir.join("home-network.dpapi");
+        persist(&dir, &pinned, home.as_bytes(), false).unwrap();
+        let pin_before = fs::read(&pinned).unwrap();
+        assert!(consent_for(&dir, &home, public.ip).unwrap_err().waiting());
+        assert!(grant_consent(&dir, &home, public.ip, || Ok(lan)).is_err()); // Private is never an opt-in
+        assert!(grant_consent(&dir, &home, public.ip, || Ok(other)).is_err()); // changed at confirmation
+        assert!(grant_consent(&dir, &home, public.ip, || Ok(new_ip)).is_err());
+        assert!(grant_consent(&dir, &other_scope, other.ip, || Ok(other)).is_err()); // different existing pin
+        let file = dir.join(PUBLIC_FILE);
+        assert!(!file.exists());
+        // A pre-existing pin cannot be replayed as consent.
+        fs::copy(&pinned, &file).unwrap();
+        assert!(consent_for(&dir, &home, public.ip).is_err());
+        grant_consent(&dir, &home, public.ip, || Ok(public)).unwrap();
+        consent_for(&dir, &home, public.ip).unwrap();
+        assert!(consent_for(&dir, &home, new_ip.ip).unwrap_err().waiting());
+        assert!(consent_for(&dir, &other_scope, public.ip)
+            .unwrap_err()
+            .waiting());
+        // A later Private reset may have selected a different home after approval.
+        // Even a still-valid Public consent and explicit pairing reset may not replace its pin.
+        persist(&dir, &pinned, other_scope.as_bytes(), true).unwrap();
+        assert!(load_scoped(
+            &dir,
+            public.ip,
+            true,
+            Some(&home),
+            NetworkAccess::ApprovedPublic,
+            now()
+        )
+        .is_err());
+        assert!(!dir.join(FILENAME).exists());
+        fs::write(&pinned, &pin_before).unwrap();
+        fs::write(&file, b"broken test consent").unwrap();
+        assert!(consent_for(&dir, &home, public.ip).is_err()); // cached success no longer applies
+        grant_consent(&dir, &home, public.ip, || Ok(public)).unwrap();
+        consent_for(&dir, &home, public.ip).unwrap();
+        revoke_consent(&dir).unwrap();
+        revoke_consent(&dir).unwrap(); // idempotent and only removes the opt-in
+        assert!(consent_for(&dir, &home, public.ip).unwrap_err().waiting());
+        assert_eq!(fs::read(&pinned).unwrap(), pin_before);
+        assert!(!dir.join(FILENAME).exists());
+        fs::remove_file(&pinned).unwrap();
+        grant_consent(&dir, &home, public.ip, || Ok(public)).unwrap(); // first run; still no pairing or pin creation
+        assert!(!pinned.exists() && !dir.join(FILENAME).exists());
+        revoke_consent(&dir).unwrap();
+    }
     #[test]
     fn pin_and_invite_include_only_public_connection_fields() {
         let ip = Ipv4Addr::new(192, 0, 2, 1);
@@ -506,7 +735,8 @@ mod tests {
         f.profile = 4;
         let other = f.scope_key().unwrap();
         let scoped_file = dir.join("home-network.dpapi");
-        let loaded = load_scoped(&dir, a, false, Some(&home), now()).unwrap();
+        let loaded =
+            load_scoped(&dir, a, false, Some(&home), NetworkAccess::Private, now()).unwrap();
         assert!(check_pinned_scope(&scoped_file, false, Some(&other))
             .unwrap_err()
             .waiting());
@@ -522,13 +752,37 @@ mod tests {
         fs::write(&scoped_file, sealed).unwrap();
         assert!(disk == fs::read(dir.join(FILENAME)).unwrap()); // legacy rollback reads the exact same bytes
         assert!(loaded.id.token == same.token); // upgrading the old pair is nondestructive
-        assert!(load_scoped(&dir, a, false, Some(&other), now()).is_err());
-        assert!(load_scoped(&dir, a, false, Some(&home), loaded.start - 1).is_err());
+        assert!(load_scoped(&dir, a, false, Some(&other), NetworkAccess::Private, now()).is_err());
+        assert!(load_scoped(
+            &dir,
+            a,
+            false,
+            Some(&home),
+            NetworkAccess::Private,
+            loaded.start - 1
+        )
+        .is_err());
         assert!(warning(loaded.end, loaded.end - 29 * 86400));
         assert!(!warning(loaded.end, loaded.end - 31 * 86400));
-        let before = load_scoped(&dir, a, false, Some(&home), loaded.end - 1).unwrap();
+        let before = load_scoped(
+            &dir,
+            a,
+            false,
+            Some(&home),
+            NetworkAccess::Private,
+            loaded.end - 1,
+        )
+        .unwrap();
         assert!(before.id.cert == same.cert);
-        let expired = load_scoped(&dir, a, false, Some(&home), loaded.end).unwrap();
+        let expired = load_scoped(
+            &dir,
+            a,
+            false,
+            Some(&home),
+            NetworkAccess::Private,
+            loaded.end,
+        )
+        .unwrap();
         assert!(expired.id.cert != same.cert && expired.id.token != same.token);
         assert!(
             expired.note.contains("истёк")

@@ -16,6 +16,7 @@ param(
  [Parameter(ParameterSetName='Publish')][version]$MinimumHelperVersion='1.2.3',
  [Parameter(ParameterSetName='Publish')][switch]$RequireFullInstaller,
  [Parameter(ParameterSetName='Publish')][switch]$FirstRelease,
+ [Parameter(ParameterSetName='Publish')][ValidatePattern('^[0-9a-f]{64}$')][string]$AndroidReinstallSigner,
  [Parameter(ParameterSetName='Publish')][switch]$ValidateOnly,
  [Parameter(Mandatory,ParameterSetName='Verify')][string]$VerifyIndex,
  [Parameter(Mandatory,ParameterSetName='Verify')][string]$VerifyFile,
@@ -57,9 +58,14 @@ function ApkInfo([string]$path){
  if($prints.Count -ne 1){throw 'Require exactly one verified APK certificate'}
  return @{package=$pkg;code=$code;version=$name;certificate=$prints[0]}
 }
-function AssertPreviousApk($old,$previous,$current,[string]$version,[long]$code){
- if($old.version -cne $previous.version -or [long]$old.version_code -ne [long]$previous.code -or $previous.package -cne $current.package -or $previous.certificate -cne $current.certificate){throw 'Prior APK identity/version differs from authenticated baseline or requested signer'}
+function AssertPreviousApk($old,$previous,$current,[string]$version,[long]$code,[string]$reinstallSigner){
+ if($old.version -cne $previous.version -or [long]$old.version_code -ne [long]$previous.code -or $previous.package -cne $current.package){throw 'Prior APK identity/version differs from authenticated baseline or requested signer'}
  if([version]$version -le [version]$previous.version -or $code -le [long]$previous.code){throw 'New version must exceed actual prior APK'}
+ if($reinstallSigner){
+  # One explicit recovery release only, following the loss of the original Android key.
+  # This is NOT a compatible in-place Android update. Both certificates must match the reviewed identities.
+  if($previous.package -cne 'ru.pocketpc.remote' -or $previous.version -cne '1.2.4' -or $previous.code -ne 7 -or $version -cne '1.2.5' -or $code -ne 8 -or $previous.certificate -cne '2bb42abcff90e1ca5601ac744732ef6225158929187988540618e5e5a1b4fc74' -or $reinstallSigner -cnotmatch '^[0-9a-f]{64}$' -or $current.certificate -cne $reinstallSigner -or $current.certificate -ceq $previous.certificate){throw 'Invalid explicitly authorized Android reinstall transition'}
+ } elseif($previous.certificate -cne $current.certificate){throw 'Prior APK identity/version differs from authenticated baseline or requested signer'}
 }
 $locks=New-Object 'System.Collections.Generic.List[System.IO.FileStream]'
 try{
@@ -74,6 +80,7 @@ if($PSCmdlet.ParameterSetName -eq 'Publish'){
  if($apkInfo.package -cne 'ru.pocketpc.remote' -or $apkInfo.code -ne $AndroidVersionCode -or $apkInfo.version -cne $Version){throw 'Android package/versionName/versionCode differs from requested release'}
  if(!$ValidateOnly){[IO.Directory]::CreateDirectory($Feed)|Out-Null;$locks.Add([IO.File]::Open((Join-Path $Feed '.publisher.lock'),'OpenOrCreate','ReadWrite','None'))}
  $bases=@();if([IO.File]::Exists((Join-Path $Feed 'latest.json'))){$bases+=$Feed};if($PreviousFeed){$bases+=(Resolve-Path -LiteralPath $PreviousFeed).Path}
+ if($AndroidReinstallSigner -and (!$PreviousFeed -or $FirstRelease -or !$RequireFullInstaller)){throw 'An Android reinstall recovery requires authenticated previous feed and full installer'}
  if(!$bases.Count){if(!$FirstRelease -or !$FirstAndroidSigner -or $FirstAndroidSigner -ne $apkInfo.certificate){throw 'Provide previous authenticated release directory, or explicit first-release signer/bootstrap'}}
  else{if($FirstRelease){throw 'First-release mode cannot replace a prior signed release'}}
  foreach($base in $bases|Select-Object -Unique){
@@ -81,7 +88,7 @@ if($PSCmdlet.ParameterSetName -eq 'Publish'){
   if(([version]$Version -le [version]$old.version) -or $AndroidVersionCode -le [long]$old.version_code){throw 'Both Windows version and Android code must increase, not overwrite a published version'}
   $prior=Join-Path $base ($old.android.sha256+'.apk');$locks.Add([IO.File]::Open($prior,'Open','Read','Read'));$id=Ident $prior
   if($id.sha256 -cne $old.android.sha256 -or $id.size -ne $old.android.size){throw 'Unverified previous APK'}
-  $previous=ApkInfo $prior;AssertPreviousApk $old $previous $apkInfo $Version $AndroidVersionCode
+  $previous=ApkInfo $prior;AssertPreviousApk $old $previous $apkInfo $Version $AndroidVersionCode $AndroidReinstallSigner
  }
  if(Test-Path -LiteralPath (Join-Path $Feed ('artifacts-'+$Version+'.json'))){throw 'Existing immutable distribution version'}
  # First-install verifier inspects the exact local build (never run a third-party setup).
@@ -89,6 +96,7 @@ if($PSCmdlet.ParameterSetName -eq 'Publish'){
  $vArgs=@{Setup=$Setup;Version=$Version;ServerSha256=($inventory|Where-Object role -eq windows).sha256;UpdaterSha256=($inventory|Where-Object role -eq updater).sha256}
  if($Sensor){$vArgs.SensorSha256=($inventory|Where-Object role -eq sensor).sha256}
  & $verifyScript @vArgs|Out-Null
+ if($AndroidReinstallSigner){Write-Warning 'Android 1.2.5 requires manual reinstall; existing Android installations will reject the different certificate.'}
  if($ValidateOnly){Write-Output 'Preflight passed. No signing key opened, no publication performed.';return}
 }
 $keyName='PocketPCRemote.ReleaseSigning.P256.v1'

@@ -153,11 +153,7 @@ impl NetworkView {
     fn with_notifier(notify_updater: fn()) -> Arc<Self> {
         Arc::new(Self {
             notify_updater,
-            current: Mutex::new((
-                None,
-                "Ожидание частной домашней сети…".into(),
-                Health::Pending,
-            )),
+            current: Mutex::new((None, "Проверка домашней сети…".into(), Health::Pending)),
             revision: 1.into(),
             ui: false.into(),
             signaled: false.into(),
