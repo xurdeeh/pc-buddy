@@ -1,21 +1,48 @@
-# Legacy Intel CPU Package reader (source only)
+# PC Buddy · необязательный датчик температуры CPU (Windows 1.2.2)
 
-The base PC Buddy 1.2.1 installer does **not** install this reader, a scheduled task, or any driver. Normal remote-control functions work without a CPU sensor. On Windows the base app can read fresh measurements from a compatible external HWiNFO/MSI Afterburner monitor or an already configured legacy reader.
+Сам PC Buddy работает без прав администратора. Если температура CPU уже появляется, дополнение обычно не нужно. Оно не включает удалённый доступ, не принимает команд и не меняет лимиты питания, частоты или обороты вентиляторов.
 
-This directory documents the narrow, optional legacy provider for the explicitly checked Intel CPU family/model in `main.rs`. It is not a general Intel/AMD installer. The application will show no temperature for unavailable, stale or invalid readings. Do not grant the main network application administrative privileges. Board/ACPI readings are not substitutes for CPU Package.
+## Установка и удаление
 
-## Building the legacy provider
+1. Скачайте официальный комплект со [страницы релизов PC Buddy](https://github.com/xurdeeh/pc-buddy/releases), сверив контрольную сумму с данными релиза. У проекта нет Authenticode-сертификата: подпись стороннего драйвера **не** удостоверяет авторство приложения PC Buddy.
+2. Запустите мастер PC Buddy **как обычный пользователь**. Настройка датчика выключена по умолчанию. Если включить её, отдельное окно объяснит, что будет установлено. На компьютере без PawnIO мастер загрузит его у разработчика.
+3. Подтвердите системный UAC **для той же учётной записи Windows**. Дополнение запускает только фиксированный датчик в защищённом каталоге Program Files и только при интерактивном входе этого пользователя. Не запускайте основной сетевой сервер от администратора. Если для UAC требуется ввод данных другого администратора, установка дополнения прекращается.
+4. После настройки проверьте число рядом с CPU на ПК, затем на подключённом телефоне. Если драйвер запросил перезагрузку, сделайте её в удобное время; до неё показание не подтверждено. На других моделях отсутствие показания обозначается прочерком, а не 0 °C.
+5. Для удаления используйте «Удалить датчик» в мастере или запустите обычным пользователем `PC-Buddy-Sensor-Setup.exe --remove`. Удаляется только задача этого пользователя и известные файлы дополнения (если ими не пользуется другой профиль PC Buddy). Драйвер PawnIO общий, поэтому мастер его **не удаляет**. Существующую вручную настроенную старую задачу PC Buddy мастер не меняет, не дублирует и не удаляет. Удаление самого сетевого сервера и удаление этого дополнения независимы.
 
-1. Obtain `release_0_2_12.zip` from the [official PawnIO.Modules 0.2.12 release](https://github.com/namazso/PawnIO.Modules/releases/tag/0.2.12). The archive has 83,556 bytes and SHA-256 `09698897ce19b92f1043a2e322cfcf0b1fe823e0b576971b178a65244fb0af9d`.
-2. From the verified archive select the single `IntelMSR.bin`. It must have 5,452 bytes and SHA-256 `30a5a302283de1e080dfee99e686eca91d7e53e911095cb91a320fb961f1ce12`. Place it in `sensor-helper/vendor/` for the local build only. Do not substitute an unsigned or modified module or relax Windows security.
-3. Build from this directory using stable Rust with target `x86_64-pc-windows-gnu` and the matching Windows linker. This builds but does not install or run the reader:
-   
-   ```powershell
-   rustc --edition 2021 --target x86_64-pc-windows-gnu main.rs -C opt-level=s -C panic=abort -C lto=fat -C codegen-units=1 -C strip=symbols -C target-feature=+crt-static -C link-self-contained=yes -o PocketPCRemoteSensor.exe
-   ```
+## Совместимость и ограничения
 
-A self-built reader has its own binary digest. It does not become an official release or a trusted elevated executable by being built. Full CPU-driver rollout is not part of the 1.2.1 base package. The vendor driver/runtime is obtained separately from its publisher; no driver, private key or executable is checked in here.
+| Путь | Что должно быть доступно |
+|---|---|
+| Intel, Windows 10/11 x64 | Один физический сокет, Intel CPU с MSR, DTS и Package Thermal Management (по CPUID), официальный совместимый PawnIO. Используются только два фиксированных чтения для CPU Package; модель или торговое название не зашиты. Если CPU не отдаёт корректный пакетный датчик/температурную цель, показания нет. |
+| AMD, Windows 10/11 x64 | Один физический сокет, процессор AMD семейства 17h, 19h или 1Ah, требуемые CPUID-топология, .NET Framework 4.7.2+ и официальный PawnIO 2.2.0. Нужен свежий показатель **Core (Tdie)** или **Core (Tctl/Tdie)** от процессора в проверенной LibreHardwareMonitor 0.9.6. Не используются одиночный Tctl, датчик платы, CCD или «максимум за сеанс» вместо температуры кристалла. |
+| Другие ПК | Уже включённые и совместимые источники телеметрии основной программы (например, HWiNFO Shared Memory) могут предоставлять показания независимо от этого дополнения. Его мастер не настраивает чужие приложения. |
+| Не поддерживаются дополнением | ARM, 32-битная ОС, несколько пакетов/неопределимая топология, неподдерживаемые AMD/Intel, недоступные физические датчики, блокирующая политика Windows, недоверенный/иной непроверенный драйвер. Виртуальная машина обычно не предоставляет данные физического процессора. Не отключайте защиты ОС ради показаний. |
 
-## Redistribution
+Физическое показание проверялось на совместимом настольном Intel Core через уже установленный датчик. На AMD проверены официальная библиотека, её зависимости, ограничения и тестовые показания; физический Ryzen в этой проверке не участвовал. Безопасный `--check` запускает только проверку модели/топологии, не ставит драйвер и не обещает реальные °C.
 
-The precise matching [IntelMSR module source and includes](vendor/) are from upstream revision [40a95f0c812b09f78e05b2d5aa4614cbcef67b0a](https://github.com/namazso/PawnIO.Modules/tree/40a95f0c812b09f78e05b2d5aa4614cbcef67b0a). The upstream module was compiled with the Pawn compiler (64-bit cells and `-iinclude -C64 -;+ -(+ -p` options), as described in [the upstream build workflow](https://github.com/namazso/PawnIO.Modules/blob/40a95f0c812b09f78e05b2d5aa4614cbcef67b0a/.github/workflows/ci.yml). Source availability does not imply access to upstream signing keys. IntelMSR.p and registry.inc: LGPL-2.1-or-later; other included headers declare 0BSD. Original author notices have been preserved. See [COPYING](vendor/COPYING) and [THIRD_PARTY](../THIRD_PARTY.md).
+## Что загружается
+
+* [Официальный установщик PawnIO 2.2.0](https://github.com/namazso/PawnIO.Setup/releases/tag/2.2.0) **не вложен** в PC Buddy. Если драйвер отсутствует и пользователь согласился, скачивается фиксированный официальный EXE (3 410 960 байт, SHA-256 `1F519A22E47187F70A1379A48CA604981C4FCF694F4E65B734AAA74A9FBA3032`). Перед исполнением проверяются точные байты, действительная Authenticode-подпись и отпечаток подписанта `F380DCC9F706E2756A5047B832FFE719E1BC35F5`. Устанавливается только штатное **подписанное** издание, без unrestricted/developer-режима. Уже установленный неизвестный вариант не перезаписывается. Проверенная x64 DLL PawnIO имеет SHA-256 `D71F62627D66983BB9F5B1C269F27BCD8C1B8A46E794377A6330F84C198F4443`.
+* Для AMD после согласия отдельно скачивается [официальный архив LibreHardwareMonitor 0.9.6](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/releases/tag/v0.9.6), 6 632 626 байт, SHA-256 `086D9F1B5A99E643EDC2CFAAAC16051685B551E4C5AC0B32A57C58C0E529C001`. Мастер копирует в защищённую подпапку AMD ровно девять разрешённых DLL с персональными контрольными суммами (`vendor/amd-v0.9.6.tsv`). GUI, HTTP-сервер и WMI-публикация LibreHardwareMonitor не запускаются. Сам архив/DLL не распространяются внутри релиза PC Buddy.
+* В native reader включён проверенный подписанный модуль IntelMSR, LGPL-2.1-or-later. Точные исходники, лицензии, авторство и ссылки: [SENSOR-SOURCES.md](SENSOR-SOURCES.md). Код PC Buddy и внешние компоненты имеют отдельные лицензии.
+* Обновления основного пользовательского EXE **не** заменяют привилегированный измеритель или драйвер без UAC. Штатный публичный релиз и независимый SHA-256 остаются корнем доверия для самого PC Buddy.
+
+## Контракт мастера
+
+`PC-Buddy-Sensor-Setup.exe` без аргументов — интерактивная установка, `--remove` — удаление, `--check` — без UAC, только архитектурная проверка. Нельзя передать путь установки, произвольную программу/команду или адрес скачивания. Новая задача имеет тип InteractiveToken и наивысшие права только для текущего пользователя; задача доступна на изменение только администраторам/системе. Сетевой сервер не получает привилегий. Каждый запуск сверяет ACL и использует защищённую локальную память только для чтения телеметрии, без пользовательских настроек/ключей. Незнакомые объекты не присваиваются и не удаляются.
+
+Коды: 0 — успешно; 2 — неверные аргументы; 3 — неподдерживаемая конфигурация; 4 — защитная проверка или состояние не позволяет продолжить; 5 — загрузка/подлинность; 6 — отменено; 7 — ошибка операции; 8 — при удалении обнаружен ранее настроенный вручную датчик, он оставлен; 9 — свежий достоверный показатель не появился, новая бесполезная задача не оставлена; 3010 — для нового драйвера требуется перезагрузка. При 9 ранее существовавшая задача не удаляется. Временные файлы загрузки недопустимо использовать как привилегированные программы напрямую.
+
+## Сборка и безопасная проверка
+
+Windows x64, стабильный Rust для x86_64-pc-windows-gnu, MinGW и системный x64 csc.exe из .NET Framework. В обычном терминале Windows PowerShell:
+
+```powershell
+.\Build-Reader.ps1 -FetchModule -FetchProvider
+.\Build-Setup.ps1
+.\Test-Setup.ps1
+.\dist\PC-Buddy-Sensor-Setup.exe --check
+```
+
+Первая команда скачивает только закреплённые build inputs с upstream (или использует уже проверенный кэш), выполняет synthetic tests и выпускает два reader EXE; вторая упаковывает их с проверенным административным шаблоном. Тест использует искусственные массивы и определение задачи только в памяти, не регистрирует задачу, не ставит драйвер, не запрашивает UAC и не останавливает запущенный датчик. Полный цикл новой установки проверяйте отдельно в чистой Windows VM и на совместимом физическом ПК.

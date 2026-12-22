@@ -6,6 +6,13 @@
 
 > **English:** PC Buddy is a local-network remote for a Windows PC, with a native Android companion. Pair by scanning the QR code on your PC. Monitor CPU, memory and supported GPU sensors; adjust volume, lock, shut down or wake the PC. PC control stays on your home LAN. A separate signed HTTPS channel delivers app updates.
 
+## Интерфейс
+
+<a href="docs/screenshots/windows.png"><img src="docs/screenshots/windows.png" width="510" alt="PC Buddy в Windows: панель состояния и демонстрационный QR"></a>
+<a href="docs/screenshots/android.png"><img src="docs/screenshots/android.png" width="170" alt="PC Buddy на Android: показатели ПК, громкость и управление питанием"></a>
+
+Слева — окно Windows, справа — экран Android. Нажми на миниатюру, чтобы открыть изображение целиком. Показания демонстрационные; QR не подключается ни к одному компьютеру.
+
 ## Установка и первое подключение
 
 1. В разделе [последний выпуск → Assets](https://github.com/xurdeeh/pc-buddy/releases/latest) скачай **Windows-установщик** (файл `PC-Buddy-Setup-*.exe`) на компьютер и **Android APK** (файл `PC-Buddy-Android-*.apk`) на телефон. Архив **Source code** для установки не нужен.
@@ -26,7 +33,11 @@
 
 **Для Wake-on-LAN:** сначала соедини телефон с уже включённым ПК, чтобы сохранить адрес проводной сетевой карты. Если компьютер его не передал, укажи Ethernet MAC в настройках включения. Когда ПК не отвечает, появится **Включить ПК**. Поддержка пробуждения зависит от Ethernet-адаптера, настроек питания, BIOS/UEFI и режима выключения. Пульт не меняет эти настройки или маршрутизатор. Надпись «Нет связи» может также означать, что ПК в другой сети или приложение закрыто.
 
-**Температура CPU в версии 1.2.1.** Установщик не добавляет драйвер или датчик температуры. Если HWiNFO или MSI Afterburner уже передаёт совместимое показание CPU через общую память, PC Buddy его покажет. Поддерживается и ранее установленный отдельный датчик PC Buddy для Intel Core i7-14700KF. Если источника нет, вместо температуры будет прочерк; все остальные функции пульта продолжают работать. Установка расширенного датчика из самого мастера предусмотрена для будущей версии, в 1.2.1 этой опции нет.
+**Температура CPU: что показывает PC Buddy.** Если HWiNFO или MSI Afterburner уже передаёт совместимое показание через общую память, устанавливать что-либо ещё не нужно. Если нет, в полном Windows-установщике 1.2.2 можно выбрать **Отображать температуру процессора**. По умолчанию опция выключена. Если достоверного замера нет, в приложении останется прочерк, а остальные функции пульта будут работать.
+
+- Датчик рассчитан на однопроцессорные системы. Для Intel нужны аппаратные датчики цифровой температуры и температуры пакета; для совместимых AMD семейств 17h, 19h и 1Ah — достоверное измерение Tdie или Tctl/Tdie. Показания материнской платы и приблизительные значения не подставляются. На Intel проверено чтение от прежнего работающего датчика. Новый путь AMD проверен на тестовых данных и оригинальных библиотеках, но не на физическом Ryzen. Полный сценарий с чистой Windows не проверялся; поддержка конкретной модели не гарантируется.
+- Мастер заранее показывает, какие внешние компоненты понадобятся. Только после согласия он может скачать подписанный драйвер PawnIO 2.2.0, а для AMD — библиотеки LibreHardwareMonitor 0.9.6. Windows запросит UAC для установки измерителя; основное приложение остаётся непривилегированным. Датчик запускается при входе в эту учётную запись Windows. Не отключай защиту Windows ради получения температуры.
+- Автообновление с 1.2.1 обновляет пульт, но **не устанавливает датчик**. Для добавления запусти полный **PC-Buddy-Setup-1.2.2-x64.exe** из раздела Releases. Для удаления открой этот мастер снова и выбери **Удалить датчик…**. Общесистемный драйвер PawnIO и прежний вручную установленный датчик не удаляются.
 
 ## Подключение и безопасность
 
@@ -48,13 +59,22 @@
 
 Из корня репозитория, в PowerShell. Для пользования готовыми файлами инструменты разработки **не нужны**.
 
-**Windows.** Нужны Rust stable x64, Visual Studio Build Tools с C++ и Windows SDK (включая `rc.exe`), а для установщика — штатные Windows PowerShell, .NET Framework 4.8, MakeCab и Windows Installer. Для MSVC открой Developer PowerShell x64, чтобы инструменты SDK были в PATH.
+**Windows.** Нужны Rust stable x64, Visual Studio Build Tools с C++ и Windows SDK (включая `rc.exe`), а для установщика — штатные Windows PowerShell, .NET Framework 4.8, MakeCab и Windows Installer. Для MSVC открой Developer PowerShell x64, чтобы инструменты SDK были в PATH. Для сборки необязательного датчика также нужны цель Rust x86_64-pc-windows-gnu и совместимый MinGW-w64.
 
 ```powershell
 powershell -NoProfile -File .\server\release\Build-Public.ps1
+if ($LASTEXITCODE) { throw 'Не удалось собрать Windows-приложение' }
+
+# Чистая сборка необязательного датчика: загрузка закреплённых компонентов от производителей.
+powershell -NoProfile -File .\sensor-helper\Build-Reader.ps1 -FetchModule -FetchProvider
+if ($LASTEXITCODE) { throw 'Не удалось собрать измерители' }
+powershell -NoProfile -File .\sensor-helper\Build-Setup.ps1
+if ($LASTEXITCODE) { throw 'Не удалось собрать установщик датчика' }
 
 New-Item -ItemType Directory -Force dist | Out-Null
-powershell -NoProfile -File .\installer\Build-Installer.ps1 -ProductName 'PC Buddy' -Version '1.2.1' -PublicRelease -WithoutSensor -ServerExe .\server\target-public\release\pocket-pc-remote.exe -UpdaterExe .\server\target-public\release\PocketPCRemoteUpdate.exe -LicensesDir .\server\licenses
+$sensor = (Resolve-Path .\sensor-helper\dist\PC-Buddy-Sensor-Setup.exe).Path
+$sensorHash = (Get-FileHash -LiteralPath $sensor -Algorithm SHA256).Hash
+powershell -NoProfile -File .\installer\Build-Installer.ps1 -ProductName 'PC Buddy' -Version '1.2.2' -PublicRelease -SensorSetup $sensor -SensorSha256 $sensorHash -ServerExe .\server\target-public\release\pocket-pc-remote.exe -UpdaterExe .\server\target-public\release\PocketPCRemoteUpdate.exe -LicensesDir .\server\licenses
 ```
 
 Команда Cargo создаёт `pocket-pc-remote.exe` и `PocketPCRemoteUpdate.exe` в `server/target-public/release/`. Готовый установщик появится в `dist/`. Версия при упаковке должна совпадать с `server/Cargo.toml`.
@@ -84,7 +104,7 @@ gradle --project-dir android :app:assembleRelease
 $buildTools = Join-Path $env:ANDROID_HOME 'build-tools\35.0.0'
 $ks = Read-Host 'Путь к существующему хранилищу подписи APK'
 $alias = Read-Host 'Псевдоним существующего ключа'
-$apk = 'dist\PC-Buddy-Android-1.2.1.apk'
+$apk = 'dist\PC-Buddy-Android-1.2.2.apk'
 New-Item -ItemType Directory -Force dist | Out-Null
 & "$buildTools\apksigner.bat" sign --ks "$ks" --ks-key-alias "$alias" --v4-signing-enabled false --out "$apk" 'android\app\build\outputs\apk\release\app-release-unsigned.apk'
 if ($LASTEXITCODE) { throw 'APK не был подписан' }
@@ -101,5 +121,5 @@ if ($LASTEXITCODE) { throw 'Подпись APK не прошла проверк�
 
 - `server/` — Windows-приложение на Rust, сетевой API и проверка обновлений. Уведомления и лицензии зависимостей: [server/licenses](server/licenses).
 - `android/` — нативное Android-приложение на Kotlin. Kotlin и ZXing Core распространяются по Apache-2.0; см. [уведомления Android](android/app/src/main/assets/licenses).
-- `installer/` — исходники мастера установки Windows. `sensor-helper/` — необязательный компонент измерения температуры. Сторонний модуль PawnIO IntelMSR распространяется по LGPL-2.1-or-later; см. [COPYING](sensor-helper/vendor/COPYING).
+- `installer/` — исходники мастера установки Windows. `sensor-helper/` — необязательный компонент измерения температуры. Сторонний модуль PawnIO IntelMSR распространяется по LGPL-2.1-or-later; LibreHardwareMonitor 0.9.6 — по MPL-2.0. См. [источники и условия компонентов датчика](sensor-helper/SENSOR-SOURCES.md) и [общие уведомления](THIRD_PARTY.md).
 - Собственный код PC Buddy распространяется по [лицензии MIT](LICENSE). Условия MIT не заменяют лицензии и уведомления перечисленных сторонних компонентов.

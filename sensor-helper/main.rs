@@ -21,8 +21,11 @@ const DLL_HASH: [u8; 32] = [
     0x8c, 0x1b, 0x8a, 0x46, 0xe7, 0x94, 0x37, 0x7a, 0x63, 0x30, 0xf8, 0x4c, 0x19, 0x8f, 0x44, 0x43,
 ];
 const NAME: &str = "Local\\PocketPCRemote-IntelPackage-v1";
-const EXE: &str = "PocketPCRemoteSensor.exe";
-const MODDIR: &str = "PocketPCRemote-Sensor";
+const AMD_NAME: &str = "Local\\PCBuddy-AmdPackage-v1";
+const AMD_LIBS: &str = include_str!("vendor/amd-v0.9.6.tsv");
+const AMD_WORKER: &str = "PCBuddyAmdReader.exe";
+const EXE: &str = "PCBuddySensor.exe";
+const MODDIR: &str = "PC Buddy Sensors";
 fn w(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
@@ -63,6 +66,8 @@ unsafe extern "system" {
     ) -> H;
     fn MapViewOfFile(h: H, access: u32, hi: u32, lo: u32, len: usize) -> *mut AtomicU32;
     fn UnmapViewOfFile(p: *mut AtomicU32) -> i32;
+    fn GetSystemWindowsDirectoryW(dir:*mut u16,len:u32)->u32;
+    fn GetLogicalProcessorInformationEx(relationship:u32, buffer:*mut u8, size:*mut u32)->i32;
     fn GetLastError() -> u32;
     fn SetLastError(x: u32);
 }
@@ -276,45 +281,64 @@ fn normal_user_sid() -> Res<String> {
     }
     sid_string(buf[0] as H).ok_or(12)
 }
-fn supported() -> bool {
-    use std::arch::x86_64::__cpuid;
-    let b = __cpuid(0);
-    if b.eax < 6 {
-        return false;
-    }
-    let mut v = Vec::new();
-    for n in [b.ebx, b.edx, b.ecx] {
-        v.extend(n.to_le_bytes());
-    }
-    if v != b"GenuineIntel" || __cpuid(6).eax & 0x41 != 0x41 {
-        return false;
-    }
-    if __cpuid(0x80000000).eax < 0x80000004 {
-        return false;
-    }
-    let mut brand = Vec::new();
-    for l in 0x80000002..=0x80000004 {
-        let c = __cpuid(l);
-        for n in [c.eax, c.ebx, c.ecx, c.edx] {
-            brand.extend(n.to_le_bytes());
-        }
-    }
-    let d = __cpuid(1).eax;
-    let model = ((d >> 12) & 0xf0) | ((d >> 4) & 15);
-    (d >> 8) & 15 == 6
-        && matches!(model, 0xb7 | 0xbf)
-        && brand.windows(10).any(|s| s == b"i7-14700KF")
+// Architectural prerequisites only; never use the CPUID marketing brand/model string.
+// No CPUID bit promises an implemented TjMax register. A successful vendor read,
+// valid thermal flag and plausible TjMax/delta are always required for a number.
+fn eligible(max_leaf:u32, vendor:&[u8;12], leaf1_edx:u32, leaf6_eax:u32, packages:Option<usize>)->bool {
+    max_leaf>=6 && vendor==b"GenuineIntel" && leaf1_edx&(1<<5)!=0 &&
+        leaf6_eax&0x41==0x41 && packages==Some(1)
 }
-fn decode(target: u64, status: u64) -> Option<i32> {
-    if status & (1 << 31) == 0 {
-        return None;
+// A whole system's reading is undefined when sampling an arbitrary socket.
+// The telemetry schema publishes only one package, so reject ambiguous hosts.
+fn package_count(records:&[u8])->Option<usize> {
+    let (mut n,mut off)=(0usize,0usize);
+    while off<records.len(){
+        let h=records.get(off..off.checked_add(8)?)?;
+        let rel=u32::from_le_bytes(h[0..4].try_into().ok()?);
+        let len=u32::from_le_bytes(h[4..8].try_into().ok()?) as usize;
+        if rel!=3 || len<8 || len>records.len()-off {return None;}
+        off=off.checked_add(len)?; n=n.checked_add(1)?;
     }
-    let tj = ((target >> 16) & 255) as i32;
-    if !(85..=115).contains(&tj) {
-        return None;
-    }
-    let deg = tj - ((status >> 16) & 127) as i32;
-    (-30..=125).contains(&deg).then_some(deg * 1000)
+    (n>0).then_some(n)
+}
+fn topology()->Option<usize>{
+    let mut bytes=0u32;
+    if unsafe{GetLogicalProcessorInformationEx(3,null_mut(),&mut bytes)}!=0 ||
+        unsafe{GetLastError()}!=122 || !(8..=1_048_576).contains(&bytes){return None;}
+    // usize alignment accommodates processor group affinity structures on Win64.
+    let mut buf=vec![0usize;(bytes as usize).div_ceil(std::mem::size_of::<usize>())];
+    let capacity=bytes;
+    if unsafe{GetLogicalProcessorInformationEx(3,buf.as_mut_ptr().cast(),&mut bytes)}==0 || bytes>capacity{return None;}
+    package_count(unsafe{std::slice::from_raw_parts(buf.as_ptr().cast(),bytes as usize)})
+}
+fn amd_family(sig:u32)->u32{
+    let base=(sig>>8)&15;
+    if base==15 { base+((sig>>20)&255) } else {base}
+}
+fn amd_eligible(vendor:&[u8;12],sig:u32,max_ext:u32,packages:Option<usize>)->bool {
+    vendor==b"AuthenticAMD" && matches!(amd_family(sig),0x17|0x19|0x1a) && max_ext>=0x8000001e && packages==Some(1)
+}
+#[derive(Clone,Copy,PartialEq,Debug)] enum Provider{Intel,Amd}
+fn provider()->Option<Provider>{
+    use std::arch::x86_64::__cpuid;
+    let c=__cpuid(0);if c.eax<1{return None;}
+    let mut v=[0u8;12];v[..4].copy_from_slice(&c.ebx.to_le_bytes());v[4..8].copy_from_slice(&c.edx.to_le_bytes());v[8..].copy_from_slice(&c.ecx.to_le_bytes());
+    let pkg=topology();
+    if c.eax>=6 && eligible(c.eax,&v,__cpuid(1).edx,__cpuid(6).eax,pkg){Some(Provider::Intel)}
+    else if amd_eligible(&v,__cpuid(1).eax,__cpuid(0x80000000).eax,pkg){Some(Provider::Amd)}else{None}
+}
+fn elevated()->bool{
+    let mut raw=null_mut();
+    if unsafe{OpenProcessToken(GetCurrentProcess(),8,&mut raw)}==0{return false;}
+    let token=Owned(raw);let mut yes=0u32;let mut len=0u32;
+    unsafe{GetTokenInformation(token.0,20,(&mut yes as *mut u32).cast(),4,&mut len)!=0 && len==4 && yes!=0}
+}
+fn decode(target:u64,status:u64)->Option<i32>{
+    if status&(1<<31)==0{return None;}
+    let tj=((target>>16)&255) as i32;
+    let delta=((status>>16)&127) as i32;
+    if !(60..=125).contains(&tj) || delta>tj{return None;}
+    Some((tj-delta)*1000)
 }
 type Open = unsafe extern "system" fn(*mut H) -> i32;
 type Load = unsafe extern "system" fn(H, *const u8, usize) -> i32;
@@ -417,7 +441,7 @@ impl Drop for Mapping {
     }
 }
 impl Mapping {
-    fn create() -> Res<Self> {
+    fn create(label: &str) -> Res<Self> {
         let u = normal_user_sid()?;
         let desc = format!("O:BAG:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x00020005;;;{u})");
         let mut sd = null_mut();
@@ -438,7 +462,7 @@ impl Mapping {
             sd: sd.0,
             inherit: 0,
         };
-        let name = w(NAME);
+        let name = w(label);
         unsafe {
             SetLastError(0);
         }
@@ -476,10 +500,74 @@ impl Mapping {
         put(2, seq);
     }
 }
-fn run() -> Res<()> {
-    if std::env::args_os().count() != 1 {
-        return Err(2);
+// Run only developer-pinned files in the administrator-owned fixed AMD directory. No
+// shell, OS search path, environment-supplied runtime, user configuration or CLI.
+fn windows_dir()->Res<PathBuf>{
+    let mut b=[0u16;32768];let n=unsafe{GetSystemWindowsDirectoryW(b.as_mut_ptr(),b.len() as u32)} as usize;
+    if n==0 || n>=b.len(){return Err(21);}
+    let path=PathBuf::from(std::ffi::OsString::from_wide(&b[..n]));
+    path.is_absolute().then_some(path).ok_or(21)
+}
+fn verify_file(path:&Path,len:usize,digest:&str)->bool{
+    use std::io::Read;
+    if !(1..=4_000_000).contains(&len) || !secure(path){return false;}
+    let Ok(f)=std::fs::File::open(path) else{return false;};
+    if !f.metadata().is_ok_and(|m|m.is_file() && m.len()==len as u64){return false;}
+    let mut b=Vec::with_capacity(len);
+    if f.take((len+1) as u64).read_to_end(&mut b).is_err()||b.len()!=len{return false;}
+    hash(&b).map(|h|h.iter().map(|x|format!("{x:02x}")).collect::<String>()).as_deref()==Some(digest)
+}
+fn run_amd(app:&Path,map:&mut Mapping)->Res<()>{
+    use std::{process::{Command,Stdio},io::Read,os::windows::process::CommandExt};
+    let dir=app.join("AMD");
+    if !secure(&dir){return Err(21);}
+    let mut expected=std::collections::BTreeSet::new();
+    for row in AMD_LIBS.lines(){let a:Vec<_>=row.split('\t').collect();
+        if a.len()!=3 || !a[0].ends_with(".dll") || !expected.insert(a[0]) ||
+            !verify_file(&dir.join(a[0]),a[1].parse().map_err(|_|21)?,a[2]){return Err(21);}
     }
+    let exe=dir.join(AMD_WORKER);
+    if !verify_file(&exe,env!("PCB_AMD_SIZE").parse().map_err(|_|21)?,env!("PCB_AMD_SHA")){return Err(21);}
+    expected.insert(AMD_WORKER);
+    for f in std::fs::read_dir(&dir).map_err(|_|21)?{
+        let n=f.map_err(|_|21)?.file_name().to_str().ok_or(21)?.to_owned();
+        if !expected.remove(n.as_str()){return Err(21);}
+    }
+    if !expected.is_empty(){return Err(21);}
+    let win=windows_dir()?;let system=win.join("System32");
+    let mut c=Command::new(exe);
+    c.arg("--sample").env_clear().env("SystemRoot",&win).env("windir",&win)
+        .env("Path",&system).current_dir(&dir).creation_flags(0x08000000) // CREATE_NO_WINDOW
+        .stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped());
+    let mut child=c.spawn().map_err(|_|22)?;
+    let result=(||->Res<()>{
+        let mut pipe=child.stdout.take().ok_or(22)?;
+        let mut failures=0;
+        loop {
+            let mut word=[0u8;4];pipe.read_exact(&mut word).map_err(|_|22)?;
+            let n=i32::from_le_bytes(word);
+            let value=(1..=125_000).contains(&n).then_some(n);
+            map.publish(value);failures=if value.is_some(){0}else{failures+1};
+            if failures>=5{return Err(20);}
+        }
+    })();
+    let _=child.kill();let _=child.wait();
+    result
+}
+fn run() -> Res<()> {
+    let mut args=std::env::args_os().skip(1);
+    match (args.next(),args.next()) {
+        (None,None)=>{},
+        (Some(arg),None) if arg=="--check-cpu"=>{
+            // Offline capability probe: no filesystem, driver, sensor, DLL or IPC.
+            return if provider().is_some(){Ok(())}else{Err(13)};
+        }
+        (Some(arg),None) if arg=="--provider"=>{
+            return match provider(){Some(Provider::Intel)=>Ok(()),Some(Provider::Amd)=>Err(1),None=>Err(13)};
+        }
+        _=>return Err(2),
+    }
+    if !elevated(){return Err(12);}
     if unsafe { SetDefaultDllDirectories(0x800) } == 0 {
         return Err(10);
     }
@@ -496,11 +584,11 @@ fn run() -> Res<()> {
     {
         return Err(11);
     }
-    if !supported() {
-        return Err(13);
-    }
+    let chosen=provider().ok_or(13)?;
+    // Respect an existing helper or any name collision before opening the driver.
+    let mut map = Mapping::create(if chosen==Provider::Amd{AMD_NAME}else{NAME})?;
+    if chosen==Provider::Amd{return run_amd(&appdir,&mut map);}
     let p = Pawn::new(&dll)?;
-    let mut map = Mapping::create()?;
     let mut failures = 0;
     loop {
         let v = p.sample();
@@ -518,35 +606,51 @@ fn main() {
     }
 }
 #[cfg(test)]
-mod tests {
+mod tests{
     use super::*;
-    #[test]
-    fn good() {
-        assert_eq!(decode(100 << 16, (1 << 31) | (52 << 16)), Some(48000));
-        assert_eq!(decode(100 << 16, 1 << 31), Some(100000));
+    #[test] fn zen_family_gate(){
+        for e in [8,10,11]{assert!(amd_eligible(b"AuthenticAMD",(e<<20)|0xf00,0x8000001e,Some(1)));}
+        for n in [0xf00,0x100f00,0xf00000]{assert!(!amd_eligible(b"AuthenticAMD",n,0x8000001e,Some(1)));}
+        assert!(!amd_eligible(b"AuthenticAMD",0x800f00,0x80000010,Some(1)));
+        assert!(!amd_eligible(b"AuthenticAMD",0x800f00,0x8000001e,Some(2)));
+        assert!(!amd_eligible(b"GenuineIntel",0x800f00,0x8000001e,Some(1)));
+        assert_ne!(NAME,AMD_NAME);assert_eq!(AMD_LIBS.lines().count(),9);
     }
-    #[test]
-    fn invalid() {
-        assert_eq!(decode(100 << 16, 52 << 16), None);
-        assert_eq!(decode(0, 1 << 31), None);
-        assert_eq!(decode(200 << 16, 1 << 31), None);
+    #[test] fn architectural_gate(){
+        assert!(eligible(6,b"GenuineIntel",32,0x41,Some(1)));
+        assert!(eligible(0x24,b"GenuineIntel",u32::MAX,0x4141,Some(1)));
+        assert!(!eligible(6,b"AuthenticAMD",32,0x41,Some(1)));
+        assert!(!eligible(5,b"GenuineIntel",32,0x41,Some(1)));
+        assert!(!eligible(6,b"GenuineIntel",0,0x41,Some(1)));
+        for bits in [0,1,0x40]{assert!(!eligible(6,b"GenuineIntel",32,bits,Some(1)));}
+        for sockets in [None,Some(0),Some(2)]{assert!(!eligible(6,b"GenuineIntel",32,0x41,sockets));}
     }
-    #[test]
-    fn pins_and_cpu_capability() {
-        assert_eq!(MODULE.len(), 5452);
-        assert_eq!(hash(MODULE), Some(MODULE_HASH));
-        assert!(!trusted_sid("S-1-5-32-545"));
-        println!("CPU compatibility (CPUID only): {}.", supported());
+    #[test] fn handles_windows_package_record_boundaries(){
+        let one=[3,0,0,0,16,0,0,0,0,0,0,0,0,0,0,0];assert_eq!(package_count(&one),Some(1));
+        assert_eq!(package_count(&[one,one].concat()),Some(2));
+        for v in [&[][..],&one[..7],&one[..10],&[3,0,0,0,0,0,0,0][..],&[0,0,0,0,8,0,0,0][..]]{assert_eq!(package_count(v),None);}
     }
-    #[test]
-    fn vendor_file_and_acl_without_driver_access() {
-        let p = pf().unwrap();
-        let f = p.join("PawnIO").join("PawnIOLib.dll");
-        if f.exists() {
-            assert!(secure(&p));
-            assert!(secure(f.parent().unwrap()));
-            assert!(secure(&f));
-            assert_eq!(hash(&std::fs::read(f).unwrap()), Some(DLL_HASH));
-        }
+    #[test] fn temperatures_jsonl_vectors(){
+        // Canonical JSON-lines fixtures: [TjMax,delta,valid-bit,expected millidegrees or null].
+        // Small integer-only test grammar, never used for external or production input.
+        let cases=r#"[100,52,1,48000]
+[100,0,1,100000]
+[70,25,1,45000]
+[105,65,1,40000]
+[110,65,1,45000]
+[125,0,1,125000]
+[100,8,0,null]
+[85,120,1,null]
+[0,0,1,null]
+[150,0,1,null]"#;
+        for l in cases.lines(){let a=l.strip_prefix('[').unwrap().strip_suffix(']').unwrap().split(',').collect::<Vec<_>>();assert_eq!(a.len(),4);
+            let u=|i:usize| a[i].parse::<u64>().unwrap();let target=u(0)<<16;let status=(u(1)<<16)|(u(2)<<31);
+            let want=if a[3]=="null"{None}else{Some(a[3].parse::<i32>().unwrap())};assert_eq!(decode(target,status),want,"{l}");}
+    }
+    #[test] fn pins_and_ownership_filter(){
+        assert_eq!(MODULE.len(),5452);assert_eq!(hash(MODULE),Some(MODULE_HASH));
+        assert!(!trusted_sid("S-1-5-32-545"));assert!(!trusted_sid("S-1-1-0"));
+        assert!(trusted_sid("S-1-5-18"));assert!(trusted_sid("S-1-5-32-544"));
+        assert_eq!(EXE,"PCBuddySensor.exe");assert_eq!(MODDIR,"PC Buddy Sensors");
     }
 }

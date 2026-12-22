@@ -56,6 +56,7 @@ if($hasSensor){
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 if(!$LicensesDir){$LicensesDir=Join-Path $root 'server\licenses'}
 $LicensesDir=(Resolve-Path -LiteralPath $LicensesDir).Path
+if($PublicRelease -and $hasSensor -and !(Test-Path -LiteralPath (Join-Path $LicensesDir 'hardware-readers') -PathType Container)){throw 'Public sensor release needs audited hardware-readers notices.'}
 if($PublicRelease -and !(Test-Path -LiteralPath (Join-Path $LicensesDir 'toolchain-runtime') -PathType Container)){throw 'Public release requires audited third-party notices, including toolchain-runtime.'}
 foreach($entry in (Get-ChildItem -LiteralPath $LicensesDir -Recurse -Force)){if($entry.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Unsafe linked entry in notices tree'}}
 [IO.Compression.ZipFile]::CreateFromDirectory($LicensesDir,(Join-Path $work 'ThirdParty-Licenses.zip'),[IO.Compression.CompressionLevel]::Optimal,$false)
@@ -77,6 +78,7 @@ $ProductName для Windows · $Version
 "@
 if($hasSensor){
  $guide=$guide.Replace('Установщик не включает драйвер и не меняет службы или защиту Windows.','Дополнительный датчик включается только по вашему выбору. Для отдельного системного компонента нужен UAC; при необходимости может потребоваться официальный подписанный PawnIO. Не отключайте защиту Windows. На неподдерживаемом оборудовании температура не подменяется выдуманным числом.')
+ $guide+="\r\n\r\nПоддерживаются не все ПК: нужны совместимые аппаратные датчики одного Intel/AMD процессора, Windows x64 и разрешение политики безопасности. Для поддерживаемых AMD компонент может дополнительно загрузить проверенные библиотеки LibreHardwareMonitor 0.9.6. Физический AMD в проверке релиза не использовался. Если данных нет, отображается прочерк. Установка обновления основного EXE сама по себе не включает датчик."
  $guide+="\r\n\r\nЧтобы удалить дополнительный датчик отдельно, откройте мастер PC Buddy и нажмите «Удалить датчик…» или запустите тот же мастер с параметром --remove-sensor. Удаление PC Buddy через параметры Windows не удаляет общий драйвер PawnIO; дополнительный датчик настраивается и удаляется отдельно."
  $guide=$guide.Replace('\r\n',([Environment]::NewLine))
 }

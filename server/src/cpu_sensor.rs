@@ -247,12 +247,19 @@ mod local {
         fn LocalFree(h: Handle) -> Handle;
     }
     pub(super) fn helper(now: u64) -> Option<f64> {
+        // Readers publish the identical PCT1 package/die layout; no user-supplied object name.
+        // Old Intel publishers keep their original ABI; AMD never masquerades as an Intel object.
+        ["Local\\PocketPCRemote-IntelPackage-v1", "Local\\PCBuddy-AmdPackage-v1"]
+            .iter()
+            .find_map(|name| trusted_helper_map(name, now))
+    }
+    fn trusted_helper_map(name: &str, now: u64) -> Option<f64> {
         // FILE_MAP_READ | READ_CONTROL only. User-created lookalikes must never qualify.
         let h = unsafe {
             OpenFileMappingW(
                 0x0002_0004,
                 0,
-                wide("Local\\PocketPCRemote-IntelPackage-v1").as_ptr(),
+                wide(name).as_ptr(),
             )
         };
         if h.is_null() {

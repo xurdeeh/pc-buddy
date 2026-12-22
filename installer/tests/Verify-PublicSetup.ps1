@@ -28,6 +28,10 @@ $notices=@($files|Where-Object Name -eq 'ThirdParty-Licenses.zip')
 $zip=[IO.Compression.ZipFile]::OpenRead($notices[0].FullName);try{
  $z=@($zip.Entries|ForEach-Object {$_.FullName.Replace('\','/')})
  if(!($z -contains 'toolchain-runtime/Rust-standard-library-COPYRIGHT.html') -or !($z -contains 'toolchain-runtime/LLVM-LICENSE.txt') -or !($z -contains 'toolchain-runtime/COPYING.MinGW-w64-runtime.txt')){throw 'Missing audited runtime notices'}
+ if($SensorSha256){
+   foreach($required in @('hardware-readers/IntelMSR/COPYING','hardware-readers/IntelMSR/IntelMSR.p','hardware-readers/LibreHardwareMonitor-0.9.6-LICENSE','hardware-readers/SENSOR-SOURCES.md')){if($z -notcontains $required){throw ('Missing hardware notice: '+$required)}}
+   if(@($z|Where-Object {$_ -like 'hardware-readers/IntelMSR/include/*.inc'}).Count -lt 7){throw 'Incomplete embedded module corresponding sources'}
+ }
 }finally{$zip.Dispose()}
 [pscustomobject]@{Version=$Version;SetupBytes=(Get-Item -LiteralPath $Setup).Length;SetupSha256=(Get-FileHash $Setup).Hash;MsiSha256=(Get-FileHash $msi).Hash;SensorSha256=$hash;AdministrativeExtractOnly=$true}
 # Remove only these named artifacts and empty directories inside our freshly created verification root.

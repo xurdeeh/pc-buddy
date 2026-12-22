@@ -95,7 +95,7 @@ internal sealed class Wizard:Form{
    Style(install,"Установить",446,412+extra,130,true);install.Click+=async (o,e)=>await Go();Controls.Add(install);
    CancelButton=cancel;FormClosing+=(o,e)=>{if(busy)e.Cancel=true;};
  }
- static bool Running(){foreach(var n in new[]{"PocketPCRemote","pocket-pc-remote"}){foreach(var p in Process.GetProcessesByName(n))using(p){if(p.SessionId==Process.GetCurrentProcess().SessionId)return true;}}return false;}
+ static bool Running(){foreach(var n in (Brand.Fixture?new[]{"PCBuddyIsolatedQATray"}:new[]{"PocketPCRemote","pocket-pc-remote"})){foreach(var p in Process.GetProcessesByName(n))using(p){if(p.SessionId==Process.GetCurrentProcess().SessionId)return true;}}return false;}
  internal bool ConfirmParent(string dir,string risk){
    if(String.IsNullOrEmpty(risk))return true;
    string msg="Другой пользователь этого ПК может переименовать или заменить папку:\n"+risk.Replace("\n","; ")+"\n\nПосле установки он сможет подменить путь к PC Buddy. При запуске, в том числе из автозагрузки, вместо PC Buddy может открыться чужая программа с вашими правами. Права родительских папок изменены не будут.\n\nБезопаснее выбрать личную папку. Всё равно установить в "+dir+"?";
