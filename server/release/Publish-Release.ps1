@@ -70,6 +70,7 @@ function AssertPreviousApk($old,$previous,$current,[string]$version,[long]$code,
 $locks=New-Object 'System.Collections.Generic.List[System.IO.FileStream]'
 try{
 if($PSCmdlet.ParameterSetName -eq 'Publish'){
+ if([version]$Version -ge [version]'1.2.6' -and (!$Sensor -or !$RequireFullInstaller)){throw 'Sensor-capable releases require a verified CPU sensor setup and full installer migration.'}
  $Feed=[IO.Path]::GetFullPath($Feed);if($Feed -notmatch '^[A-Za-z]:\\' -or $Feed.StartsWith('\\')){throw 'Use a local release directory'}
  if($MinimumHelperVersion.ToString() -notmatch '^\d+\.\d+\.\d+$' -or $MinimumHelperVersion -gt [version]$Version){throw 'MinimumHelperVersion must be three components <= release version'}
  $roles=[ordered]@{windows=$WindowsExe;android=$AndroidApk;setup=$Setup;updater=$Updater};if($Sensor){$roles.sensor=$Sensor}

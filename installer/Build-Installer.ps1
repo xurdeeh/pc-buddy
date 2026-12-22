@@ -2,7 +2,7 @@
 param(
  [string]$ServerExe,[string]$UpdaterExe,[string]$Icon,
  [string]$ProductName='PC Buddy',[string]$Version,
- [switch]$TestFixture,[string]$FixtureFamily,[string]$SensorSetup,[string]$SensorSha256,[switch]$PublicRelease,[switch]$SensorFixture,[string]$LicensesDir,[switch]$WithoutSensor
+ [switch]$TestFixture,[string]$FixtureFamily,[string]$SensorSetup,[string]$SensorSha256,[switch]$PublicRelease,[switch]$SensorFixture,[string]$LicensesDir,[switch]$WithoutSensor,[string]$OutputDirectory
 )
 $ErrorActionPreference='Stop'
 $root=Split-Path -Parent $PSScriptRoot;$src=Join-Path $PSScriptRoot 'src'
@@ -13,12 +13,13 @@ if(!$Icon){$Icon=Join-Path $root 'server\assets\signal.ico'}
 if($Version -notmatch '^\d{1,3}\.\d{1,3}\.\d{1,4}$' -or $ProductName -notmatch '^[\p{L}\d][\p{L}\d _-]{1,39}$'){throw 'Invalid brand/version'}
 $csc=Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 $cab=Join-Path $env:SystemRoot 'System32\makecab.exe'
-$work=Join-Path (Join-Path $PSScriptRoot 'build') ([guid]::NewGuid().ToString('N'))
-[IO.Directory]::CreateDirectory($work)|Out-Null
 if($PublicRelease -and $TestFixture){throw 'Cannot package test payloads in a public release'}
+if($PublicRelease -and $WithoutSensor){throw 'Public releases must include the verified optional CPU sensor setup; use a local build for a base-only package.'}
 if($WithoutSensor -and ($SensorSetup -or $SensorSha256 -or $SensorFixture)){throw 'A base installer cannot include a sensor bootstrap'}
 if($PublicRelease -and !$WithoutSensor -and !$SensorSetup){$SensorSetup=Join-Path $root 'sensor-helper\dist\PC-Buddy-Sensor-Setup.exe'}
 if($SensorFixture -and !$TestFixture){throw 'Test sensor requires a fixture'}
+$work=Join-Path (Join-Path $PSScriptRoot 'build') ([guid]::NewGuid().ToString('N'))
+[IO.Directory]::CreateDirectory($work)|Out-Null
 function Run($program,$argv){
  & $program @argv
  if($LASTEXITCODE -ne 0){throw "$([IO.Path]::GetFileName($program)) failed ($LASTEXITCODE)"}
@@ -141,8 +142,10 @@ $compilerArgs=@('/nologo','/optimize+','/platform:x64','/target:winexe','/refere
 if($hasSensor){$compilerArgs+=@('/define:SENSOR_ADDON',"/resource:$sensorCopy,SensorSetup.exe","$src\SensorAddon.cs")}
 Run $csc $compilerArgs
 if(!$TestFixture){
- [IO.Directory]::CreateDirectory((Join-Path $root 'dist'))|Out-Null
- $dest=Join-Path (Join-Path $root 'dist') ($name+'.exe')
+ if(!$OutputDirectory){$OutputDirectory=Join-Path $root 'dist'}
+ $OutputDirectory=[IO.Path]::GetFullPath($OutputDirectory)
+ [IO.Directory]::CreateDirectory($OutputDirectory)|Out-Null
+ $dest=Join-Path $OutputDirectory ($name+'.exe')
  Copy-Item -LiteralPath $out -Destination $dest -Force
  Write-Output "INSTALLER=$dest"
 }else{Write-Output "INSTALLER=$out"}

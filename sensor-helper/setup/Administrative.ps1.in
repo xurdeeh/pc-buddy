@@ -130,7 +130,9 @@ function SecureTask($t){
  $r=[Security.AccessControl.RawSecurityDescriptor]::new($t.GetSecurityDescriptor(7))
  if($trusted -notcontains $r.Owner.Value -or $null -eq $r.DiscretionaryAcl){throw 'task owner'}
  foreach($a in $r.DiscretionaryAcl){if($a.AceType -eq [Security.AccessControl.AceType]::AccessDenied){continue};if($a.AceType -ne [Security.AccessControl.AceType]::AccessAllowed){throw 'task ACL'}
-  if($trusted -notcontains $a.SecurityIdentifier.Value -and (([long]$a.AccessMask -band 0x500d0136) -ne 0)){throw 'task writable'}
+  # Task Scheduler permits the account read/run (FRFX). FILE_EXECUTE (0x20)
+  # is not write access; reject mutation, delete and ACL/owner changes instead.
+  if($trusted -notcontains $a.SecurityIdentifier.Value -and (([long]$a.AccessMask -band 0x500d0156) -ne 0)){throw 'task writable'}
  }
 }
 function Fresh([string]$name,[long]$notBefore=0){

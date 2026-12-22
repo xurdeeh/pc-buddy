@@ -6,11 +6,11 @@
 
 Необходимы Windows PowerShell 5.1, стандартный компилятор .NET Framework 4.8 и системные MakeCab / Windows Installer. Сначала соберите для релиза приложение и помощник обновлений. Полный HTTPS-адрес публичного канала задаётся при компиляции обоих Rust EXE; этот скрипт упаковывает уже готовые файлы. Подробности подписания манифеста см. в документации механизма обновлений. Ключи публикации и подписи не должны попадать в дистрибутив.
 
-Выпуск 1.2.2 включает модуль **необязательной** настройки температуры (не готовый драйвер). Сначала соберите Sensor-Setup по инструкции в [sensor-helper](../sensor-helper/README.md) и независимо сверьте хеш bootstrap. Хеш входного bootstrap подтверждайте по проверенному артефакту соответствующего выпуска, а не только по имени файла.
+Публичный установщик 1.2.6 обязательно включает модуль **необязательной** настройки температуры (не готовый драйвер). Сначала соберите Sensor-Setup по инструкции в [sensor-helper](../sensor-helper/README.md) и независимо сверьте хеш bootstrap. Хеш входного bootstrap подтверждайте по проверенному артефакту соответствующего выпуска, а не только по имени файла.
 
-    .\installer\Build-Installer.ps1 -Version 1.2.5 -PublicRelease -ServerExe .\server\target\release\pocket-pc-remote.exe -UpdaterExe .\server\target\release\PocketPCRemoteUpdate.exe -SensorSetup .\sensor-helper\dist\PC-Buddy-Sensor-Setup.exe -SensorSha256 $VerifiedSensorSha256 -LicensesDir .\server\licenses
+    .\installer\Build-Installer.ps1 -Version 1.2.6 -PublicRelease -ServerExe .\server\target\release\pocket-pc-remote.exe -UpdaterExe .\server\target\release\PocketPCRemoteUpdate.exe -SensorSetup .\sensor-helper\dist\PC-Buddy-Sensor-Setup.exe -SensorSha256 $VerifiedSensorSha256 -LicensesDir .\server\licenses
 
-Результат: dist\PC-Buddy-Setup-1.2.5-x64.exe. Полное дерево лицензий включает toolchain-runtime и hardware-readers. Неверный хеш дополнения либо версия основного EXE останавливает сборку. Мастер PC Buddy не имеет Authenticode-подписи издателя. Это не отменяет проверку подписи стороннего системного драйвера. Для независимой пересборки используйте SHA-256 своей проверенной сборки; не подменяйте хеши официальной сборки своими.
+Результат: dist\PC-Buddy-Setup-1.2.6-x64.exe. Полное дерево лицензий включает toolchain-runtime и hardware-readers. Неверный хеш дополнения либо версия основного EXE останавливает сборку. Мастер PC Buddy не имеет Authenticode-подписи издателя. Это не отменяет проверку подписи стороннего системного драйвера. Для независимой пересборки используйте SHA-256 своей проверенной сборки; не подменяйте хеши официальной сборки своими.
 
 ## Права, сеть и датчик
 
@@ -35,3 +35,5 @@ Build-Installer.ps1 с **-TestFixture** создаёт исключительн�
 * Верификация комплекта **до запуска**: из независимо полученной доверенной копии исходников вызовите `server/release/Publish-Release.ps1 -VerifyIndex <artifacts-ВЕРСИЯ.json> -VerifyFile <Setup.exe> -Role setup`; для других файлов: `windows`, `updater`, `android`, `sensor`. Проверьте заранее полученный публичный ключ. Тот же сайт, подменивший и программу и ключ, не является независимым источником. Локальная неподписанная QA-сборка не получает доверие автоматически; это не Authenticode.
 * `tests/Test-PublicNetwork.ps1` проверяет выбор и смену сети, точные параметры Public-правила и откат только созданного правила без сетевых обращений, UAC, запуска приложения или установки.
 * Для QA соберите `Build-Installer.ps1 -TestFixture -SensorFixture -FixtureFamily audit123` и передайте полученный `STAGE` в `tests/Test-AuditFixtures.ps1 -Stage <путь>`. Правила сети подменяются моками; MSI не исполняется. `tests/Verify-PublicSetup.ps1` читает базу MSI, проверяет шесть строк File и хеш встроенного зонда сети и отсутствие таблицы CustomAction, распаковывает CAB как данные и сравнивает хеши. Это не симулятор установки Windows, UAC, сбоя питания или проверки драйвера.
+
+Для публичных выпусков сборка без проверенного CPU-датчика запрещена. Сам датчик остаётся выключенным до выбора пользователем. -OutputDirectory позволяет помещать кандидат в отдельную папку, не меняя файлы предыдущего выпуска.
