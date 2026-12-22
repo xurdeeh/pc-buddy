@@ -419,11 +419,12 @@ mod audio {
         })
         .unwrap_or((None, None))
     }
-    pub(super) fn set(percent: u8) -> Result<(), String> {
+    pub(super) fn set(percent: u8, until: Instant) -> Result<(), String> {
         if percent > 100 {
             return Err("Громкость должна быть от 0 до 100".into());
         }
         with_endpoint(|volume| {
+            super::check_deadline(until)?;
             check(
                 unsafe {
                     (volume.table().set_scalar)(volume.raw(), f32::from(percent) / 100.0, null())
@@ -432,8 +433,9 @@ mod audio {
             )
         })
     }
-    pub(super) fn mute(muted: bool) -> Result<(), String> {
+    pub(super) fn mute(muted: bool, until: Instant) -> Result<(), String> {
         with_endpoint(|volume| {
+            super::check_deadline(until)?;
             check(
                 unsafe { (volume.table().set_mute)(volume.raw(), i32::from(muted), null()) },
                 "не удалось переключить звук",
@@ -441,11 +443,85 @@ mod audio {
         })
     }
 }
+fn check_deadline(until: Instant) -> Result<(), String> {
+    (Instant::now() < until)
+        .then_some(())
+        .ok_or_else(|| "Срок выполнения команды истёк".into())
+}
+type AudioValue = (Option<u8>, Option<bool>);
+#[derive(Default)]
+struct AudioCache {
+    at: Option<Instant>,
+    value: AudioValue,
+    running: bool,
+    generation: u64,
+}
+impl AudioCache {
+    fn request(&mut self, now: Instant) -> (AudioValue, Option<u64>) {
+        let age = self.at.map(|at| now.saturating_duration_since(at));
+        let current = if age.is_some_and(|a| a < Duration::from_secs(8)) {
+            self.value
+        } else {
+            (None, None)
+        };
+        let request = !self.running && age.is_none_or(|a| a >= Duration::from_secs(2));
+        if request {
+            self.running = true;
+        }
+        (current, request.then_some(self.generation))
+    }
+    fn finish(&mut self, generation: u64, now: Instant, value: AudioValue) {
+        self.running = false;
+        if generation == self.generation {
+            self.at = Some(now);
+            self.value = value;
+        }
+    }
+}
+fn audio_cache() -> &'static Mutex<AudioCache> {
+    static CACHE: std::sync::OnceLock<Mutex<AudioCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(AudioCache::default()))
+}
+fn cached_audio() -> AudioValue {
+    let (value, request) = audio_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .request(Instant::now());
+    if let Some(generation) = request {
+        // A stalled COM endpoint can occupy one worker, never the status path or the UI.
+        let started = Instant::now();
+        let finish = move |sample| {
+            audio_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .finish(generation, started, sample)
+        };
+        if std::thread::Builder::new()
+            .name("audio-snapshot".into())
+            .spawn(move || finish(audio::status()))
+            .is_err()
+        {
+            finish((None, None));
+        }
+    }
+    value
+}
+fn invalidate_audio() {
+    let mut c = audio_cache().lock().unwrap_or_else(|e| e.into_inner());
+    c.at = None;
+    c.generation = c.generation.wrapping_add(1);
+}
 pub fn system_status() -> Value {
+    let audio = cached_audio();
+    status_with_audio(audio)
+}
+pub fn dashboard_status() -> Value {
+    status_with_audio((None, None))
+}
+fn status_with_audio((volume, muted): AudioValue) -> Value {
     let cpu = cpu_percent();
     let ram = physical_memory();
     let g = gpu();
-    let (volume, muted) = audio::status();
     json!({
         "cpu_percent":cpu, "ram_used_bytes":ram.map(|r|r.0), "ram_total_bytes":ram.map(|r|r.1),
         "gpu_name":g.name, "gpu_percent":g.pct, "gpu_temp_c":g.temp,
@@ -455,19 +531,17 @@ pub fn system_status() -> Value {
         "cpu_temp_c":cpu_sensor::cpu_package_temp(), "volume_percent":volume,"muted":muted,
     })
 }
-pub fn set_volume(percent: u8) -> Result<(), String> {
-    audio::set(percent)
+pub fn set_volume_before(percent: u8, until: Instant) -> Result<(), String> {
+    check_deadline(until)?;
+    audio::set(percent, until)?;
+    invalidate_audio();
+    Ok(())
 }
-pub fn set_muted(muted: bool) -> Result<(), String> {
-    audio::mute(muted)
-}
-
-fn app_name(id: &str) -> Result<&'static str, String> {
-    match id {
-        "notepad" => Ok("notepad.exe"),
-        "calculator" => Ok("calc.exe"),
-        _ => Err("Неизвестный идентификатор приложения".into()),
-    }
+pub fn set_muted_before(muted: bool, until: Instant) -> Result<(), String> {
+    check_deadline(until)?;
+    audio::mute(muted, until)?;
+    invalidate_audio();
+    Ok(())
 }
 fn system_command(dir: &Path, exe: &str) -> Command {
     let mut c = Command::new(dir.join(exe));
@@ -477,20 +551,17 @@ fn system_command(dir: &Path, exe: &str) -> Command {
         .stderr(Stdio::null());
     c
 }
-pub fn launch(id: &str) -> Result<(), String> {
-    let exe = app_name(id)?;
-    let dir = sysdir().map_err(|e| e.to_string())?;
-    // Do not accept arguments or paths, and do not invoke cmd.exe or the URL shell handler.
-    system_command(&dir, exe)
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("Не удалось запустить приложение: {e}"))
-}
+#[cfg(test)]
 pub fn power(action: &str, dry_run: bool) -> Result<(), String> {
+    power_before(action, dry_run, Instant::now() + Duration::from_secs(2))
+}
+pub fn power_before(action: &str, dry_run: bool, until: Instant) -> Result<(), String> {
+    check_deadline(until)?;
     match action {
         "lock" if dry_run => Ok(()),
         "shutdown" if dry_run => Ok(()),
         "lock" => {
+            check_deadline(until)?;
             if unsafe { LockWorkStation() } != 0 {
                 Ok(())
             } else {
@@ -503,6 +574,7 @@ pub fn power(action: &str, dry_run: bool) -> Result<(), String> {
         "shutdown" => {
             let dir = sysdir().map_err(|e| e.to_string())?;
             // No /f, so this program never requests forcibly closing windows with unsaved work.
+            check_deadline(until)?;
             let mut child = system_command(&dir, "shutdown.exe")
                 .args(["/s", "/t", "0"])
                 .creation_flags(CREATE_NO_WINDOW)
@@ -554,13 +626,31 @@ mod tests {
     }
     #[test]
     fn commands_closed_by_default() {
-        assert_eq!(app_name("calculator").unwrap(), "calc.exe");
-        assert!(app_name("../calc.exe").is_err());
-        assert!(app_name("notepad --foo").is_err());
-        assert!(set_volume(101).is_err());
+        assert!(set_volume_before(101, Instant::now() + Duration::from_secs(1)).is_err());
+        assert!(set_muted_before(true, Instant::now()).is_err());
         assert!(power("shutdown", true).is_ok());
         assert!(power("lock", true).is_ok());
         assert!(power("force-reboot", true).is_err());
+    }
+    #[test]
+    fn audio_stall_is_single_flight_and_stale_is_unknown() {
+        let now = Instant::now();
+        let mut c = AudioCache::default();
+        assert_eq!(c.request(now), ((None, None), Some(0)));
+        assert_eq!(
+            c.request(now + Duration::from_secs(600)),
+            ((None, None), None)
+        );
+        c.finish(0, now, (Some(33), Some(false)));
+        assert_eq!(c.request(now), ((Some(33), Some(false)), None));
+        assert_eq!(
+            c.request(now + Duration::from_secs(9)),
+            ((None, None), Some(0))
+        );
+        c.generation = 1;
+        c.at = None;
+        c.finish(0, now, (Some(99), Some(true)));
+        assert_eq!(c.request(now), ((None, None), Some(1)));
     }
     #[test]
     fn read_only_status() {

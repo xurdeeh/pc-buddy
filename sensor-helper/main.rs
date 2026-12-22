@@ -517,8 +517,52 @@ fn verify_file(path:&Path,len:usize,digest:&str)->bool{
     if f.take((len+1) as u64).read_to_end(&mut b).is_err()||b.len()!=len{return false;}
     hash(&b).map(|h|h.iter().map(|x|format!("{x:02x}")).collect::<String>()).as_deref()==Some(digest)
 }
-fn run_amd(app:&Path,map:&mut Mapping)->Res<()>{
-    use std::{process::{Command,Stdio},io::Read,os::windows::process::CommandExt};
+// Kill-on-close job contains the fixed AMD reader. It cannot sample until assigned.
+#[repr(C)] struct JobLimit {
+    process_time:i64, job_time:i64, flags:u32, min_ws:usize, max_ws:usize,
+    active:u32, affinity:usize, priority:u32, scheduling:u32, io:[u64;6], memory:[usize;4]
+}
+#[link(name="kernel32")]
+unsafe extern "system" {
+    fn CreateJobObjectW(sa:*const Sa,name:*const u16)->H;
+    fn SetInformationJobObject(j:H,class:i32,b:*const c_void,len:u32)->i32;
+    fn AssignProcessToJobObject(j:H,p:H)->i32;
+    fn WaitForSingleObject(h:H,ms:u32)->u32;
+}
+const _:()=assert!(std::mem::size_of::<JobLimit>()==144);
+fn backoff(fail:u32)->Duration{Duration::from_secs((2u64<<fail.min(5)).min(60))}
+fn monitor_worker(c:&mut std::process::Command,first:Duration,next:Duration,mut publish:impl FnMut(Option<i32>))->Res<()>{
+    use std::{io::{Read,Write},os::windows::io::AsRawHandle,sync::mpsc::sync_channel};
+    let raw=unsafe{CreateJobObjectW(null(),null())};if raw.is_null(){return Err(23);}
+    let job=Owned(raw);
+    let mut limits:JobLimit=unsafe{std::mem::zeroed()};limits.flags=0x2000;
+    if unsafe{SetInformationJobObject(job.0,9,(&limits as *const JobLimit).cast(),144)}==0{return Err(23);}
+    let mut child=c.spawn().map_err(|_|22)?;
+    let result=(||->Res<()>{
+        if unsafe{AssignProcessToJobObject(job.0,child.as_raw_handle())}==0{return Err(23);}
+        child.stdin.take().ok_or(22)?.write_all(&[1]).map_err(|_|22)?;
+        let mut pipe=child.stdout.take().ok_or(22)?;
+        // A dedicated blocked reader costs no polling CPU; killing the private job closes stdout.
+        let (tx,rx)=sync_channel(1);
+        std::thread::Builder::new().name("temperature-pipe".into()).spawn(move||{
+            let mut word=[0u8;4];while pipe.read_exact(&mut word).is_ok(){
+                if tx.send(i32::from_le_bytes(word)).is_err(){break;}
+            }
+        }).map_err(|_|22)?;
+        let (mut timeout,mut bad)=(first,0);
+        loop {
+            let n=rx.recv_timeout(timeout).map_err(|_|22)?;timeout=next;
+            let v=(1..=125_000).contains(&n).then_some(n);publish(v);
+            bad=if v.is_some(){0}else{bad+1};if bad>=5{return Err(20);}
+        }
+    })();
+    // Never start a second worker unless this one demonstrably terminated.
+    drop(job); let _=child.kill();
+    if unsafe{WaitForSingleObject(child.as_raw_handle(),3000)}!=0{return Err(23);}
+    result
+}
+fn run_amd(app:&Path,map:&mut Mapping,fail:&mut u32)->Res<()>{
+    use std::{process::{Command,Stdio},os::windows::process::CommandExt};
     let dir=app.join("AMD");
     if !secure(&dir){return Err(21);}
     let mut expected=std::collections::BTreeSet::new();
@@ -538,21 +582,19 @@ fn run_amd(app:&Path,map:&mut Mapping)->Res<()>{
     let mut c=Command::new(exe);
     c.arg("--sample").env_clear().env("SystemRoot",&win).env("windir",&win)
         .env("Path",&system).current_dir(&dir).creation_flags(0x08000000) // CREATE_NO_WINDOW
-        .stdin(Stdio::null()).stderr(Stdio::null()).stdout(Stdio::piped());
-    let mut child=c.spawn().map_err(|_|22)?;
-    let result=(||->Res<()>{
-        let mut pipe=child.stdout.take().ok_or(22)?;
-        let mut failures=0;
-        loop {
-            let mut word=[0u8;4];pipe.read_exact(&mut word).map_err(|_|22)?;
-            let n=i32::from_le_bytes(word);
-            let value=(1..=125_000).contains(&n).then_some(n);
-            map.publish(value);failures=if value.is_some(){0}else{failures+1};
-            if failures>=5{return Err(20);}
-        }
-    })();
-    let _=child.kill();let _=child.wait();
-    result
+        .stdin(Stdio::piped()).stderr(Stdio::null()).stdout(Stdio::piped());
+    let mut healthy=0;
+    monitor_worker(&mut c,Duration::from_secs(12),Duration::from_secs(8),|v|{
+        map.publish(v);healthy=if v.is_some(){(healthy+1).min(5)}else{0};
+        if healthy>=5{*fail=0;}
+    })
+}
+fn supervise<T>(ctx:&mut T,mut attempt:impl FnMut(&mut T,&mut u32)->Res<()>,
+                mut offline:impl FnMut(&mut T,Duration))->Res<()>{
+    let mut fail=0u32;
+    loop{match attempt(ctx,&mut fail){
+        Err(20|22)=>{offline(ctx,backoff(fail));fail=fail.saturating_add(1);},other=>return other
+    }}
 }
 fn run() -> Res<()> {
     let mut args=std::env::args_os().skip(1);
@@ -587,18 +629,25 @@ fn run() -> Res<()> {
     let chosen=provider().ok_or(13)?;
     // Respect an existing helper or any name collision before opening the driver.
     let mut map = Mapping::create(if chosen==Provider::Amd{AMD_NAME}else{NAME})?;
-    if chosen==Provider::Amd{return run_amd(&appdir,&mut map);}
-    let p = Pawn::new(&dll)?;
-    let mut failures = 0;
-    loop {
-        let v = p.sample();
-        map.publish(v);
-        failures = if v.is_some() { 0 } else { failures + 1 };
-        if failures >= 5 {
-            return Err(20);
+    supervise(&mut map,|map,fail|{
+        if chosen==Provider::Amd {return run_amd(&appdir,map,fail);}
+        {
+            // A busy device/invalid reading is transient. A failed pin/ACL is not.
+            if !secure(&vendor)||!secure(&dll){return Err(11);}
+            match Pawn::new(&dll){
+                Ok(p)=>{
+                    let(mut bad,mut healthy)=(0,0);
+                    loop{let v=p.sample();map.publish(v);
+                        if v.is_some(){bad=0;healthy=(healthy+1).min(5);if healthy>=5{*fail=0;}}
+                        else{healthy=0;bad+=1;if bad>=5{break;}}
+                        std::thread::sleep(Duration::from_secs(2));
+                    }
+                },
+                Err(16|17)=>{},Err(other)=>return Err(other),
+            }
         }
-        std::thread::sleep(Duration::from_secs(2));
-    }
+        Err(20)
+    },|map,pause|{map.publish(None);std::thread::sleep(pause)})
 }
 fn main() {
     if let Err(code) = run() {
@@ -608,6 +657,40 @@ fn main() {
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test] fn no_spin_on_failures(){assert_eq!([0,1,2,3,4,5,50].map(|n|backoff(n).as_secs()),[2,4,8,16,32,60,60]);}
+    #[test] fn worker_eof_hang_and_recovery(){
+        use std::{process::{Command,Stdio},time::Instant};
+        // Fixture is a plain user process writing synthetic bytes, not a sensor.
+        let ps=windows_dir().unwrap().join("System32/WindowsPowerShell/v1.0/powershell.exe");
+        for (code,expect,rc) in [("[Console]::OpenStandardOutput().WriteByte(1);Start-Sleep -Seconds 30",None,22),
+            ("$o=[Console]::OpenStandardOutput();$b=[BitConverter]::GetBytes([int]49000);$o.Write($b,0,4);$o.Flush();Start-Sleep -Seconds 30",Some(49000),22),
+            ("$o=[Console]::OpenStandardOutput();$b=[BitConverter]::GetBytes([int]0);1..5|%{$o.Write($b,0,4)};$o.Flush();Start-Sleep -Seconds 30",None,20),
+            ("$o=[Console]::OpenStandardOutput();$b=[BitConverter]::GetBytes([int]49000);$o.Write($b,0,4);$o.Flush()",Some(49000),22)] {
+            let mut c=Command::new(&ps);c.args(["-NoProfile","-NonInteractive","-Command",code])
+                .stdin(Stdio::piped()).stderr(Stdio::null()).stdout(Stdio::piped());
+            let start=Instant::now();let mut last=None;
+            assert_eq!(monitor_worker(&mut c,Duration::from_secs(3),Duration::from_secs(2),|v|last=v),Err(rc));
+            assert_eq!(last,expect);assert!(start.elapsed()<Duration::from_secs(12));
+        }
+    }
+    #[test] fn five_gaps_then_new_worker_publishes_valid_sample(){
+        use std::process::{Command,Stdio};
+        let ps=windows_dir().unwrap().join("System32/WindowsPowerShell/v1.0/powershell.exe");
+        let (mut tries,mut pauses)=(0,Vec::new());let mut observed=Vec::new();
+        let done=supervise(&mut observed,|out,_|{
+            tries+=1;assert!(tries<=2);let code=if tries==1{
+                "$o=[Console]::OpenStandardOutput();$b=[BitConverter]::GetBytes([int]0);1..5|%{$o.Write($b,0,4)};$o.Flush()"
+            }else{
+                "$o=[Console]::OpenStandardOutput();$b=[BitConverter]::GetBytes([int]51000);$o.Write($b,0,4);$o.Flush()"
+            };
+            let mut c=Command::new(&ps);c.args(["-NoProfile","-NonInteractive","-Command",code])
+                .stdin(Stdio::piped()).stderr(Stdio::null()).stdout(Stdio::piped());
+            let rc=monitor_worker(&mut c,Duration::from_secs(8),Duration::from_secs(8),|v|out.push(v));
+            if tries==2 && out.last()==Some(&Some(51000)){Ok(())}else{rc}
+        },|out,pause|{out.push(None);pauses.push(pause);});
+        assert_eq!(done,Ok(()));assert_eq!(pauses,[Duration::from_secs(2)]);
+        assert_eq!(observed,[None,None,None,None,None,None,Some(51000)]);
+    }
     #[test] fn zen_family_gate(){
         for e in [8,10,11]{assert!(amd_eligible(b"AuthenticAMD",(e<<20)|0xf00,0x8000001e,Some(1)));}
         for n in [0xf00,0x100f00,0xf00000]{assert!(!amd_eligible(b"AuthenticAMD",n,0x8000001e,Some(1)));}

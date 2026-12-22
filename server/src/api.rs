@@ -18,6 +18,7 @@ const MAX_BODY: usize = 2048;
 pub enum Mode {
     Real,
     DryRun,
+    ReadOnlyMetrics,
 }
 struct Ticket {
     issued: Instant,
@@ -50,19 +51,63 @@ pub struct Api {
     wake: Option<crate::lan::Wake>,
     peers: Mutex<HashMap<IpAddr, Peer>>,
     status: Mutex<Option<(Instant, Value)>>,
+    sampling: Mutex<()>,
+    verifying: Arc<tokio::sync::Semaphore>,
+    home: Option<(crate::lan::Lan, i64, i64)>,
+    active: std::sync::atomic::AtomicBool,
 }
 impl Api {
     pub fn new(token: &str, mode: Mode) -> Arc<Self> {
         Self::with_wake(token, mode, None)
     }
     pub fn with_wake(token: &str, mode: Mode, wake: Option<crate::lan::Wake>) -> Arc<Self> {
+        Self::build(token, mode, wake, None)
+    }
+    pub fn home(token: &str, lan: crate::lan::Lan, start: i64, end: i64) -> Arc<Self> {
+        Self::build(token, Mode::Real, lan.wake(), Some((lan, start, end)))
+    }
+    fn build(
+        token: &str,
+        mode: Mode,
+        wake: Option<crate::lan::Wake>,
+        home: Option<(crate::lan::Lan, i64, i64)>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             wake,
+            home,
+            verifying: Arc::new(tokio::sync::Semaphore::new(1)),
+            sampling: Mutex::new(()),
+            active: true.into(),
             token: token.to_owned(),
             mode,
             peers: Mutex::new(HashMap::new()),
             status: Mutex::new(None),
         })
+    }
+    pub fn safe_listener(&self, loopback: bool) -> bool {
+        matches!(
+            (self.mode, loopback, self.home),
+            (Mode::DryRun | Mode::ReadOnlyMetrics, true, None) | (Mode::Real, false, Some(_))
+        )
+    }
+    pub fn retire(&self) {
+        self.active
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+    fn live(&self) -> bool {
+        self.active.load(std::sync::atomic::Ordering::Acquire)
+    }
+    fn valid_origin(&self) -> bool {
+        self.live()
+            && match (self.mode, self.home) {
+                (Mode::DryRun, None) => true,
+                (Mode::Real, Some((expected, start, end))) => {
+                    (start..end).contains(&crate::identity::now())
+                        && crate::lan::discover().is_ok_and(|l| l == expected)
+                        && self.live()
+                }
+                _ => false,
+            }
     }
     /// Fixed-size/per-peer pre-handshake gate; authenticated and anonymous use the same local-only port.
     pub fn admit(&self, ip: IpAddr) -> bool {
@@ -105,15 +150,28 @@ impl Api {
         }
     }
     fn metrics(&self) -> Value {
-        let Ok(mut cache) = self.status.lock() else {
+        let cached = || {
+            self.status.lock().ok().and_then(|c| {
+                c.as_ref()
+                    .and_then(|(at, v)| (at.elapsed() < Duration::from_secs(2)).then(|| v.clone()))
+            })
+        };
+        if let Some(v) = cached() {
+            return v;
+        }
+        let Ok(_one) = self.sampling.try_lock() else {
             return json!({"ok":false,"error":"status_unavailable"});
         };
-        if let Some((at, value)) = cache.as_ref() {
-            if at.elapsed() < Duration::from_secs(2) {
-                return value.clone();
-            }
+        if let Some(v) = cached() {
+            return v;
         }
-        let mut v = crate::pc::system_status();
+        let mut v = if self.mode == Mode::DryRun {
+            json!({"cpu_percent":12.5,"ram_used_bytes":536870912u64,"ram_total_bytes":2147483648u64,
+                "gpu_name":null,"gpu_percent":null,"gpu_temp_c":null,"vram_used_bytes":null,"vram_total_bytes":null,
+                "gpu_source":null,"gpu_sample_age_ms":null,"cpu_temp_c":null,"volume_percent":null,"muted":null})
+        } else {
+            crate::pc::system_status()
+        };
         let Some(map) = v.as_object_mut() else {
             return json!({"ok":false,"error":"status_unavailable"});
         };
@@ -126,15 +184,17 @@ impl Api {
         map.insert("server_version".into(), env!("CARGO_PKG_VERSION").into());
         map.insert(
             "pc_name".into(),
-            std::env::var("COMPUTERNAME")
-                .unwrap_or_else(|_| "Windows PC".into())
-                .into(),
+            (if self.mode == Mode::DryRun {
+                "PC Buddy QA".to_string()
+            } else {
+                std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows PC".into())
+            })
+            .into(),
         );
-        map.insert(
-            "apps".into(),
-            json!([{"id":"calculator","name":"Калькулятор"},{"id":"notepad","name":"Блокнот"}]),
-        );
-        *cache = Some((Instant::now(), v.clone()));
+        map.insert("apps".into(), json!([]));
+        if let Ok(mut cache) = self.status.lock() {
+            *cache = Some((Instant::now(), v.clone()));
+        }
         v
     }
     fn clear_metrics(&self) {
@@ -220,23 +280,89 @@ fn power_name(s: &str) -> bool {
 fn success() -> Resp {
     response(200, json!({"ok":true}))
 }
-async fn pc_call<F>(f: F) -> Result<(), ()>
+// One independent worker for any OS-side action. No Tokio blocking-queue backlog, and
+// the permit stays with a hung worker. Dropping an HTTP request cancels unstarted work.
+static ACTION_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+#[derive(Debug, PartialEq, Eq)]
+enum ActionError {
+    Busy,
+    Unconfirmed,
+    Failed,
+}
+async fn action<F>(api: Arc<Api>, deadline: Instant, f: F) -> Result<(), ActionError>
 where
     F: FnOnce() -> Result<(), String> + Send + 'static,
 {
-    tokio::task::spawn_blocking(f)
+    let check = api.clone();
+    action_checked(api, deadline, move || check.valid_origin(), f).await
+}
+async fn action_checked<F, V>(
+    api: Arc<Api>,
+    deadline: Instant,
+    validate: V,
+    f: F,
+) -> Result<(), ActionError>
+where
+    F: FnOnce() -> Result<(), String> + Send + 'static,
+    V: FnOnce() -> bool + Send + 'static,
+{
+    let permit = ACTION_GATE.try_acquire().map_err(|_| ActionError::Busy)?;
+    if Instant::now() >= deadline || !api.live() {
+        return Err(ActionError::Unconfirmed);
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("pc-control".into())
+        .spawn(move || {
+            let _held = permit;
+            if tx.is_closed()
+                || !validate()
+                || !api.live()
+                || tx.is_closed()
+                || Instant::now() >= deadline
+            {
+                return;
+            }
+            let result = f().map_err(|_| ActionError::Failed);
+            let _ = tx.send(result);
+        })
+        .map_err(|_| ActionError::Failed)?;
+    tokio::time::timeout_at(deadline.into(), rx)
         .await
-        .map_err(|_| ())?
-        .map_err(|_| ())
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(Err(ActionError::Unconfirmed))
+}
+fn action_reply(result: Result<(), ActionError>, code: &'static str) -> Resp {
+    match result {
+        Ok(()) => success(),
+        Err(ActionError::Busy) => error(503, "control_busy"),
+        Err(ActionError::Unconfirmed) => error(503, "action_unconfirmed"),
+        Err(ActionError::Failed) => error(503, code),
+    }
+}
+fn update_response(
+    apk: bool,
+    metadata: impl FnOnce() -> Result<Resp, String>,
+    download: impl FnOnce() -> Result<Resp, String>,
+) -> Resp {
+    match if apk { download() } else { metadata() } {
+        Ok(r) => r,
+        Err(e) if e == "no_release" => error(404, "no_release"),
+        Err(e) if e == "busy" => error(503, "try_again"),
+        _ => error(503, "release_unavailable"),
+    }
 }
 pub async fn handle(
     api: Arc<Api>,
     ip: IpAddr,
     r: Request<Incoming>,
+    accepted: Instant,
 ) -> Result<Resp, std::convert::Infallible> {
-    Ok(dispatch(api, ip, r).await)
+    Ok(dispatch(api, ip, r, accepted + Duration::from_secs(3)).await)
 }
-async fn dispatch(api: Arc<Api>, ip: IpAddr, r: Request<Incoming>) -> Resp {
+async fn dispatch(api: Arc<Api>, ip: IpAddr, r: Request<Incoming>, deadline: Instant) -> Resp {
+    // Deadline begins at TCP accept, including handshake, headers, body and OS handoff.
     let (h, b) = r.into_parts();
     if h.headers.get_all("authorization").iter().count() != 1
         || !api.authorized(h.headers.get("authorization").map(|v| v.as_bytes()))
@@ -251,25 +377,49 @@ async fn dispatch(api: Arc<Api>, ip: IpAddr, r: Request<Incoming>) -> Resp {
         return error(404, "not_found");
     }
     let path = h.uri.path();
+    // Check the currently connected Windows network of an authenticated request, not
+    // just the last UI snapshot. Never hand a prior LAN's state to another profile.
+    if api.mode == Mode::ReadOnlyMetrics && (h.method != Method::GET || path != "/api/status") {
+        return error(403, "read_only_test");
+    }
+    if api.mode == Mode::Real {
+        // A slow Windows NLM call cannot build a backlog of detached blocking tasks.
+        let permit =
+            match tokio::time::timeout_at(deadline.into(), api.verifying.clone().acquire_owned())
+                .await
+            {
+                Ok(Ok(p)) => p,
+                _ => return error(503, "network_unavailable"),
+            };
+        let a = api.clone();
+        let check = tokio::task::spawn_blocking(move || {
+            let _held = permit;
+            a.valid_origin()
+        });
+        if !matches!(
+            tokio::time::timeout_at(deadline.into(), check).await,
+            Ok(Ok(true))
+        ) {
+            return error(503, "network_changed");
+        }
+    }
     if h.method == Method::GET {
         if matches!(path, "/api/update/android" | "/api/update/android/apk") {
-            if api.mode == Mode::DryRun { return error(404, "no_release"); }
+            if api.mode == Mode::DryRun {
+                return error(404, "no_release");
+            }
             let apk = path.ends_with("/apk");
-            return match tokio::task::spawn_blocking(crate::release::android_body).await {
-                Ok(Ok((m,b))) if !apk => {
-                    drop(b);
-                    response(200, json!({"ok":true,"version":m.version,"version_code":m.version_code,"sha256":m.android.sha256,"size":m.android.size}))
-                }
-                Ok(Ok((_,b))) => Response::builder().status(200)
+            return tokio::task::spawn_blocking(move||update_response(apk,||{
+                let m=crate::release::android_manifest()?;
+                Ok(response(200,json!({"ok":true,"version":m.version,"version_code":m.version_code,"sha256":m.android.sha256,"size":m.android.size})))
+            },||{
+                let (_,b)=crate::release::android_body()?;
+                Response::builder().status(200)
                     .header("content-type","application/vnd.android.package-archive")
-                    .header("content-length",b.len().to_string())
-                    .header("cache-control","no-store").header("x-content-type-options","nosniff")
-                    .header("connection","close").body(Full::new(Bytes::from(b)))
-                    .unwrap_or_else(|_|error(503,"unavailable")),
-                Ok(Err(ref e)) if e=="busy" => error(503,"try_again"),
-                Ok(Err(ref e)) if e=="no_release" => error(404,"no_release"),
-                _ => error(503,"release_unavailable"),
-            };
+                    .header("content-length",b.len().to_string()).header("cache-control","no-store")
+                    .header("x-content-type-options","nosniff").header("connection","close")
+                    .body(Full::new(Bytes::from(b))).map_err(|_|"invalid_response".into())
+            })).await.unwrap_or_else(|_|error(503,"release_unavailable"));
         }
         if path != "/api/status" {
             return error(404, "not_found");
@@ -307,7 +457,7 @@ async fn dispatch(api: Arc<Api>, ip: IpAddr, r: Request<Incoming>) -> Resp {
         return error(413, "request_too_large");
     }
     let Ok(Ok(all)) =
-        tokio::time::timeout(Duration::from_secs(3), Limited::new(b, MAX_BODY).collect()).await
+        tokio::time::timeout_at(deadline.into(), Limited::new(b, MAX_BODY).collect()).await
     else {
         return error(413, "invalid_body");
     };
@@ -319,20 +469,20 @@ async fn dispatch(api: Arc<Api>, ip: IpAddr, r: Request<Incoming>) -> Resp {
                 if v.percent > 100 {
                     return error(400, "invalid_volume");
                 };
-                pc_call(move || {
+                action(api.clone(), deadline, move || {
                     if dry {
                         Ok(())
                     } else {
-                        crate::pc::set_volume(v.percent)
+                        crate::pc::set_volume_before(v.percent, deadline)
                     }
                 })
                 .await
             } else if let Ok(v) = serde_json::from_slice::<Mute>(&body) {
-                pc_call(move || {
+                action(api.clone(), deadline, move || {
                     if dry {
                         Ok(())
                     } else {
-                        crate::pc::set_muted(v.muted)
+                        crate::pc::set_muted_before(v.muted, deadline)
                     }
                 })
                 .await
@@ -341,10 +491,8 @@ async fn dispatch(api: Arc<Api>, ip: IpAddr, r: Request<Incoming>) -> Resp {
             };
             if outcome.is_ok() {
                 api.clear_metrics();
-                success()
-            } else {
-                error(503, "audio_unavailable")
             }
+            action_reply(outcome, "audio_unavailable")
         }
         "/api/launch" => {
             let Ok(v) = serde_json::from_slice::<Launch>(&body) else {
@@ -353,11 +501,7 @@ async fn dispatch(api: Arc<Api>, ip: IpAddr, r: Request<Incoming>) -> Resp {
             if !matches!(v.id.as_str(), "calculator" | "notepad") {
                 return error(400, "invalid_app");
             }
-            if api.mode == Mode::DryRun || pc_call(move || crate::pc::launch(&v.id)).await.is_ok() {
-                success()
-            } else {
-                error(503, "app_unavailable")
-            }
+            error(410, "feature_removed")
         }
         "/api/action/prepare" => {
             let Ok(v) = serde_json::from_slice::<Prepare>(&body) else {
@@ -382,14 +526,13 @@ async fn dispatch(api: Arc<Api>, ip: IpAddr, r: Request<Incoming>) -> Resp {
                 return error(409, "invalid_or_expired_challenge");
             }
             let dry = api.mode == Mode::DryRun;
-            if pc_call(move || crate::pc::power(&v.action, dry))
-                .await
-                .is_ok()
-            {
-                success()
-            } else {
-                error(503, "action_unavailable")
-            }
+            action_reply(
+                action(api, deadline, move || {
+                    crate::pc::power_before(&v.action, dry, deadline)
+                })
+                .await,
+                "action_unconfirmed",
+            )
         }
         _ => error(404, "not_found"),
     }
@@ -398,6 +541,98 @@ async fn dispatch(api: Arc<Api>, ip: IpAddr, r: Request<Incoming>) -> Resp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn metadata_never_opens_apk_and_missing_download_fails_closed() {
+        use std::cell::Cell;
+        let reads = Cell::new(0);
+        let download = || {
+            reads.set(reads.get() + 1);
+            Err("no_release".to_string())
+        };
+        let m = update_response(
+            false,
+            || Ok(response(200, json!({"ok":true,"size":123}))),
+            download,
+        );
+        assert_eq!(m.status(), StatusCode::OK);
+        assert_eq!(reads.get(), 0);
+        let file = update_response(
+            true,
+            || panic!("must not substitute a metadata response for a missing APK"),
+            download,
+        );
+        assert_eq!(file.status(), StatusCode::NOT_FOUND);
+        assert_eq!(reads.get(), 1);
+    }
+    #[test]
+    fn expired_cancelled_or_busy_actions_cannot_reach_the_fake_device() {
+        let rt = crate::server::runtime().unwrap();
+        rt.block_on(async {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            let count = Arc::new(AtomicUsize::new(0));
+            let dry = Api::new("fixture", Mode::DryRun);
+            let expired = Instant::now() - Duration::from_secs(1);
+            let fake = |count: Arc<AtomicUsize>| {
+                move || {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            };
+            assert_eq!(
+                action(dry.clone(), expired, fake(count.clone())).await,
+                Err(ActionError::Unconfirmed)
+            );
+            let held = ACTION_GATE.try_acquire().unwrap();
+            assert_eq!(
+                action(
+                    dry.clone(),
+                    Instant::now() + Duration::from_secs(2),
+                    fake(count.clone())
+                )
+                .await,
+                Err(ActionError::Busy)
+            );
+            drop(held);
+            dry.retire();
+            assert_eq!(
+                action(
+                    dry,
+                    Instant::now() + Duration::from_secs(2),
+                    fake(count.clone())
+                )
+                .await,
+                Err(ActionError::Unconfirmed)
+            );
+            assert_eq!(count.load(Ordering::SeqCst), 0);
+            // A hanging preflight returns AFTER the caller has timed out. No
+            // kernel action is queued, even after the fake preflight is released.
+            let (release, wait) = std::sync::mpsc::channel();
+            let slow = Api::new("fixture", Mode::DryRun);
+            let final_count = count.clone();
+            let result = action_checked(
+                slow,
+                Instant::now() + Duration::from_millis(50),
+                move || wait.recv_timeout(Duration::from_secs(2)).is_ok(),
+                fake(final_count),
+            )
+            .await;
+            assert_eq!(result, Err(ActionError::Unconfirmed));
+            let _ = release.send(());
+            drop(
+                tokio::time::timeout(Duration::from_secs(2), ACTION_GATE.acquire())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+            assert_eq!(count.load(Ordering::SeqCst), 0);
+            let readonly = Api::new("fixture", Mode::ReadOnlyMetrics);
+            assert!(
+                readonly.safe_listener(true)
+                    && !readonly.safe_listener(false)
+                    && !readonly.valid_origin()
+            );
+        });
+    }
     #[test]
     fn pairing_and_ticket_rules() {
         let a = Api::new("an-example-only", Mode::DryRun);

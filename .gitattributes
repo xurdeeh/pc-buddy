@@ -12,3 +12,5 @@
 *.png binary
 *.ico binary
 *.cer binary
+android/app/gradle.lockfile text eol=lf
+android/gradlew.bat text eol=crlf

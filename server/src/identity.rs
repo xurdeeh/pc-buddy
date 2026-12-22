@@ -12,7 +12,7 @@ use ring::{
 use serde::{Deserialize, Serialize};
 use std::{
     env,
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io::{ErrorKind, Read, Write},
     net::Ipv4Addr,
     os::windows::{ffi::OsStrExt, fs::OpenOptionsExt},
@@ -53,13 +53,16 @@ fn random<const N: usize>() -> Result<[u8; N], String> {
     Ok(b)
 }
 pub fn fresh(ip: Ipv4Addr) -> Result<Identity, String> {
-    create_names(vec![ip.to_string()])
+    create_names(vec![ip.to_string()], time::OffsetDateTime::now_utc())
 }
 /// Disposable test identity only. The fixture's socket is bound exclusively to localhost.
 pub fn local_fixture(ip: Ipv4Addr) -> Result<Identity, String> {
-    create_names(vec![ip.to_string(), Ipv4Addr::LOCALHOST.to_string()])
+    create_names(
+        vec![ip.to_string(), Ipv4Addr::LOCALHOST.to_string()],
+        time::OffsetDateTime::now_utc(),
+    )
 }
-fn create_names(names: Vec<String>) -> Result<Identity, String> {
+fn create_names(names: Vec<String>, now: time::OffsetDateTime) -> Result<Identity, String> {
     let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
         .map_err(|_| "Не удалось создать ключ TLS.")?;
     // rcgen parses IP strings into iPAddress SAN, rather than a DNS name.
@@ -69,7 +72,6 @@ fn create_names(names: Vec<String>) -> Result<Identity, String> {
     params
         .distinguished_name
         .push(DnType::CommonName, "Pocket PC Remote");
-    let now = time::OffsetDateTime::now_utc();
     params.not_before = now - time::Duration::minutes(10);
     params.not_after = now + time::Duration::days(730);
     params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
@@ -219,14 +221,8 @@ fn dpapi(input: &[u8], protect: bool) -> Result<Vec<u8>, String> {
 fn wide(p: &Path) -> Vec<u16> {
     p.as_os_str().encode_wide().chain([0]).collect()
 }
-fn persist(
-    dir: &Path,
-    file: &Path,
-    id: &Identity,
-    ip: Ipv4Addr,
-    replace: bool,
-) -> Result<(), String> {
-    let bytes = dpapi(&record(id, ip)?, true)?;
+fn persist(dir: &Path, file: &Path, plain: &[u8], replace: bool) -> Result<(), String> {
+    let bytes = dpapi(plain, true)?;
     let tmp = dir.join(format!("pairing-{}.tmp", hex(&random::<12>()?)));
     let mut output = OpenOptions::new()
         .create_new(true)
@@ -256,7 +252,77 @@ fn persist(
     }
     Ok(())
 }
-fn load_at(dir: &Path, ip: Ipv4Addr, rotate: bool) -> Result<Identity, String> {
+/// Read the validity interval using Windows' DER decoder, not a bespoke ASN.1 parser.
+fn window(cert: &[u8]) -> Result<(i64, i64), String> {
+    use windows_sys::Win32::Security::Cryptography::{
+        CertCreateCertificateContext, CertFreeCertificateContext, X509_ASN_ENCODING,
+    };
+    fn seconds(t: windows_sys::Win32::Foundation::FILETIME) -> i64 {
+        (((u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)) / 10_000_000) as i64
+            - 11_644_473_600
+    }
+    unsafe {
+        let c = CertCreateCertificateContext(
+            X509_ASN_ENCODING,
+            cert.as_ptr(),
+            u32::try_from(cert.len()).map_err(|_| bad())?,
+        );
+        if c.is_null() {
+            return Err(bad());
+        }
+        let info = (*c).pCertInfo.as_ref();
+        let dates = info.map(|i| (seconds(i.NotBefore), seconds(i.NotAfter)));
+        CertFreeCertificateContext(c);
+        dates.filter(|(start, end)| start < end).ok_or_else(bad)
+    }
+}
+pub struct Loaded {
+    pub id: Identity,
+    pub start: i64,
+    pub end: i64,
+    pub note: &'static str,
+}
+pub fn now() -> i64 {
+    time::OffsetDateTime::now_utc().unix_timestamp()
+}
+pub fn warning(end: i64, clock: i64) -> bool {
+    end.saturating_sub(clock) <= 30 * 86400
+}
+fn check_pinned_scope(
+    scope: &Path,
+    rotate: bool,
+    home: Option<&str>,
+) -> Result<bool, crate::lan::DiscoveryError> {
+    use std::os::windows::fs::MetadataExt;
+    let scope_exists = match fs::symlink_metadata(scope) {
+        Ok(m) if m.is_file() && m.file_attributes() & 0x400 == 0 => true,
+        Err(e) if e.kind() == ErrorKind::NotFound => false,
+        _ => return Err(bad().into()),
+    };
+    if scope_exists && !rotate {
+        let mut b = Vec::new();
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(scope)
+            .and_then(|f| f.take((MAX_FILE + 1) as u64).read_to_end(&mut b))
+            .map_err(|_| bad())?;
+        let saved = dpapi(&b, false)?;
+        if home.map(str::as_bytes) != Some(saved.as_slice()) {
+            crate::lan::Lan::canonical_scope(&saved).ok_or_else(bad)?;
+            return Err(crate::lan::DiscoveryError::Waiting("Другая сеть или адаптер. Вернитесь в прежнюю домашнюю сеть. Только если хотите заменить сопряжение в этой частной сети, запустите --reset-pairing."));
+        }
+    }
+
+    Ok(scope_exists)
+}
+fn load_scoped(
+    dir: &Path,
+    ip: Ipv4Addr,
+    rotate: bool,
+    home: Option<&str>,
+    clock: i64,
+) -> Result<Loaded, String> {
     fs::create_dir_all(dir).map_err(|_| "Не удалось создать папку профиля.")?;
     let meta = fs::symlink_metadata(dir).map_err(|_| "Не удалось проверить папку профиля.")?;
     use std::os::windows::fs::MetadataExt;
@@ -284,27 +350,103 @@ fn load_at(dir: &Path, ip: Ipv4Addr, rotate: bool) -> Result<Identity, String> {
         Err(e) if e.kind() == ErrorKind::NotFound => false,
         Err(_) => return Err("Нет доступа к профилю подключения.".into()),
     };
+    // Older versions reject unknown pairing fields. Pin the verified Windows home
+    // separately so rollback to 1.2.2 can read an unchanged pairing.dpapi.
+    let scope = dir.join("home-network.dpapi");
+    let scope_exists =
+        check_pinned_scope(&scope, rotate, home).map_err(crate::lan::DiscoveryError::note)?;
+    let save_scope = || -> Result<(), String> {
+        if let Some(h) = home {
+            if !scope_exists || rotate {
+                persist(dir, &scope, h.as_bytes(), scope_exists)?
+            }
+        }
+        Ok(())
+    };
+    let mut note = if rotate {
+        "Сопряжение сброшено. Подключите телефон по новому QR-коду."
+    } else {
+        ""
+    };
     if exists && !rotate {
         let mut b = Vec::new();
-        File::open(&file)
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&file)
             .and_then(|f| f.take((MAX_FILE + 1) as u64).read_to_end(&mut b))
             .map_err(|_| "Не удалось прочитать профиль подключения.")?;
         let (id, previous_ip) = parse(&dpapi(&b, false)?)?;
-        if previous_ip == ip {
-            return Ok(id);
+        let (start, end) = window(&id.cert)?;
+        if clock < start {
+            return Err("Системные часы раньше начала действия сертификата. Проверьте дату и время Windows; сопряжение не изменено.".into());
         }
-        // A genuine address change invalidates both old IP SAN and old pairings.
+        if previous_ip == ip && clock < end {
+            // Migrate old same-IP v1 pairs without changing keys or tokens. The NLM profile
+            // was already verified by the real-mode supervisor. A first migration is trust-on-first-use.
+            save_scope()?;
+            return Ok(Loaded {
+                id,
+                start,
+                end,
+                note: "",
+            });
+        }
+        note = if clock >= end {
+            "Срок сертификата истёк. Отсканируйте новый QR-код на телефоне."
+        } else {
+            "Адрес домашнего ПК изменился. Отсканируйте новый QR-код; прежняя пара отключена."
+        };
     }
-    let id = fresh(ip)?;
-    persist(dir, &file, &id, ip, exists)?;
-    Ok(id)
+    let cert_clock = time::OffsetDateTime::from_unix_timestamp(clock)
+        .map_err(|_| "Проверьте системные часы Windows.")?;
+    let id = create_names(vec![ip.to_string()], cert_clock)?;
+    let (start, end) = window(&id.cert)?;
+    if clock < start || clock >= end {
+        return Err("Проверьте системные часы Windows.".into());
+    }
+    // Publish the replacement credentials before the new scope: on a partial
+    // reset, an old key/token must never become authorized on the new network.
+    persist(dir, &file, &record(&id, ip)?, exists)?;
+    save_scope()?;
+    Ok(Loaded {
+        id,
+        start,
+        end,
+        note,
+    })
 }
-pub fn load_or_create(ip: Ipv4Addr, rotate: bool) -> Result<Identity, String> {
-    let local = env::var_os("LOCALAPPDATA")
+#[cfg(test)]
+fn load_at(dir: &Path, ip: Ipv4Addr, rotate: bool) -> Result<Identity, String> {
+    load_scoped(dir, ip, rotate, None, now()).map(|p| p.id)
+}
+fn local_dir() -> Result<PathBuf, String> {
+    env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
-        .ok_or("Не найдена личная папка LocalAppData.")?;
-    load_at(&local.join("PocketPCRemote"), ip, rotate)
+        .map(|p| p.join("PocketPCRemote"))
+        .ok_or_else(|| "Не найдена личная папка LocalAppData.".into())
+}
+/// Verify a persisted network pin before even opening a listener. Rechecked
+/// under the profile lock before any migration or credential rotation.
+pub fn before_bind(lan: crate::lan::Lan, rotate: bool) -> Result<(), crate::lan::DiscoveryError> {
+    use std::os::windows::fs::MetadataExt;
+    let dir = local_dir()?;
+    match fs::symlink_metadata(&dir) {
+        Ok(m) if m.is_dir() && m.file_attributes() & 0x400 == 0 => (),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        _ => return Err(bad().into()),
+    }
+    let home = lan
+        .scope_key()
+        .ok_or("Не удалось подтвердить домашнюю сеть.")?;
+    check_pinned_scope(&dir.join("home-network.dpapi"), rotate, Some(&home)).map(|_| ())
+}
+pub fn load_or_create(lan: crate::lan::Lan, rotate: bool) -> Result<Loaded, String> {
+    let home = lan
+        .scope_key()
+        .ok_or("Не удалось подтвердить адрес, границы и профиль домашней сети.")?;
+    load_scoped(&local_dir()?, lan.ip, rotate, Some(&home), now())
 }
 
 #[cfg(test)]
@@ -343,6 +485,7 @@ mod tests {
         impl Drop for Clean {
             fn drop(&mut self) {
                 let _ = fs::remove_file(self.0.join(FILENAME));
+                let _ = fs::remove_file(self.0.join("home-network.dpapi"));
                 let _ = fs::remove_dir(&self.0);
             }
         }
@@ -356,6 +499,44 @@ mod tests {
             .any(|x| x == id.token.as_bytes()));
         let same = load_at(&dir, a, false).unwrap();
         assert!(same.token == id.token && same.key == id.key && same.cert == id.cert);
+        let mut f = crate::lan::Lan::fixture();
+        f.adapter = 1;
+        f.profile = 3;
+        let home = f.scope_key().unwrap();
+        f.profile = 4;
+        let other = f.scope_key().unwrap();
+        let scoped_file = dir.join("home-network.dpapi");
+        let loaded = load_scoped(&dir, a, false, Some(&home), now()).unwrap();
+        assert!(check_pinned_scope(&scoped_file, false, Some(&other))
+            .unwrap_err()
+            .waiting());
+        let sealed = fs::read(&scoped_file).unwrap();
+        fs::write(&scoped_file, b"invalid DPAPI fixture").unwrap();
+        assert!(!check_pinned_scope(&scoped_file, false, Some(&other))
+            .unwrap_err()
+            .waiting());
+        fs::write(&scoped_file, dpapi(b"unrelated data", true).unwrap()).unwrap();
+        assert!(!check_pinned_scope(&scoped_file, false, Some(&other))
+            .unwrap_err()
+            .waiting());
+        fs::write(&scoped_file, sealed).unwrap();
+        assert!(disk == fs::read(dir.join(FILENAME)).unwrap()); // legacy rollback reads the exact same bytes
+        assert!(loaded.id.token == same.token); // upgrading the old pair is nondestructive
+        assert!(load_scoped(&dir, a, false, Some(&other), now()).is_err());
+        assert!(load_scoped(&dir, a, false, Some(&home), loaded.start - 1).is_err());
+        assert!(warning(loaded.end, loaded.end - 29 * 86400));
+        assert!(!warning(loaded.end, loaded.end - 31 * 86400));
+        let before = load_scoped(&dir, a, false, Some(&home), loaded.end - 1).unwrap();
+        assert!(before.id.cert == same.cert);
+        let expired = load_scoped(&dir, a, false, Some(&home), loaded.end).unwrap();
+        assert!(expired.id.cert != same.cert && expired.id.token != same.token);
+        assert!(
+            expired.note.contains("истёк")
+                && expired.start <= loaded.end
+                && expired.end > loaded.end
+        );
+        fs::remove_file(dir.join("home-network.dpapi")).unwrap(); // discard this test's scoped fixture
+        let _ = load_at(&dir, a, true).unwrap(); // remaining tests exercise unscoped fixtures
         let moved = load_at(&dir, b, false).unwrap();
         assert!(moved.token != id.token && moved.cert != id.cert);
         let reset = load_at(&dir, b, true).unwrap();

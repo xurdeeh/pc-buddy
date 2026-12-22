@@ -33,9 +33,9 @@ class QrActivity:Activity(),SurfaceHolder.Callback {
         screen.addView(object:View(this){val border=Paint(1).apply{color=Color.rgb(172,243,205);style=Paint.Style.STROKE;strokeWidth=d(2).toFloat()}
             override fun onDraw(canvas:Canvas){val half=(min(width,height)*.35f);val x=width/2f;val y=height/2f
                 canvas.drawRoundRect(x-half,y-half,x+half,y+half,d(18).toFloat(),d(18).toFloat(),border)}
-        });note=TextView(this).apply{text="Наведи камеру на QR-код на экране ПК";gravity=Gravity.CENTER;textSize=17f;setTextColor(Color.WHITE);setBackgroundColor(0xBC0D1418.toInt());setPadding(d(16),d(18),d(16),d(18))}
+        });note=TextView(this).apply{accessibilityLiveRegion=View.ACCESSIBILITY_LIVE_REGION_POLITE;text="Наведи камеру на QR-код на экране ПК";gravity=Gravity.CENTER;textSize=17f;setTextColor(Color.WHITE);setBackgroundColor(0xBC0D1418.toInt());setPadding(d(16),d(18),d(16),d(18))}
         val top=FrameLayout.LayoutParams(-1,-2,Gravity.TOP);screen.addView(note,top)
-        val cancel=Button(this).apply{text="Ввести код вручную";isAllCaps=false;setOnClickListener{setResult(RESULT_CANCELED);finish()}}
+        val cancel=Button(this).apply{minimumHeight=d(48);text="Ввести код вручную";isAllCaps=false;setOnClickListener{setResult(RESULT_CANCELED);finish()}}
         val bot=FrameLayout.LayoutParams(-2,-2,Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL);bot.bottomMargin=d(32);screen.addView(cancel,bot)
         screen.setOnApplyWindowInsetsListener{v,i->v.setPadding(i.systemWindowInsetLeft,i.systemWindowInsetTop,i.systemWindowInsetRight,i.systemWindowInsetBottom);i}
         setContentView(screen)

@@ -12,6 +12,9 @@ pub struct Lan {
     pub ip: Ipv4Addr,
     pub prefix: u8,
     ethernet_mac: Option<[u8; 6]>,
+    pub profile: u128,
+    pub adapter: u128,
+    gateway: Ipv4Addr,
 }
 #[derive(Clone, Debug)]
 pub struct Wake {
@@ -31,6 +34,64 @@ fn private_block(ip: Ipv4Addr) -> Option<u8> {
     }
 }
 impl Lan {
+    pub fn same_home(self, other: Self) -> bool {
+        self.profile != 0
+            && self.adapter != 0
+            && self.profile == other.profile
+            && self.adapter == other.adapter
+            && self.prefix == other.prefix
+            && self.gateway == other.gateway
+            && self.contains(IpAddr::V4(other.ip))
+    }
+    pub fn scope_key(self) -> Option<String> {
+        if self.profile == 0 || self.adapter == 0 || !valid_gateway(self, self.gateway) {
+            return None;
+        }
+        let net = Ipv4Addr::from(u32::from(self.ip) & !self.host_mask()?);
+        Some(format!(
+            "{:032x}:{:032x}:{net}/{}:{}",
+            self.adapter, self.profile, self.prefix, self.gateway
+        ))
+    }
+    /// Distinguish a different, valid persisted home from malformed protected data.
+    /// Canonical roundtrip uses the existing scope serializer (unchanged on disk).
+    pub fn canonical_scope(raw: &[u8]) -> Option<()> {
+        if raw.len() > 120 {
+            return None;
+        }
+        let text = std::str::from_utf8(raw).ok()?;
+        let mut parts = text.splitn(4, ':');
+        let adapter = u128::from_str_radix(parts.next()?, 16).ok()?;
+        let profile = u128::from_str_radix(parts.next()?, 16).ok()?;
+        let (network, prefix) = parts.next()?.split_once('/')?;
+        let base = u32::from(network.parse::<Ipv4Addr>().ok()?);
+        let gateway = parts.next()?.parse::<Ipv4Addr>().ok()?;
+        let first = base.checked_add(1)?;
+        let host = if first == u32::from(gateway) {
+            base.checked_add(2)?
+        } else {
+            first
+        };
+        let sample = Self {
+            adapter,
+            profile,
+            gateway,
+            ip: host.into(),
+            prefix: prefix.parse().ok()?,
+            ethernet_mac: None,
+        };
+        (sample.scope_key()?.as_bytes() == raw).then_some(())
+    }
+    pub fn fixture() -> Self {
+        Self {
+            ip: Ipv4Addr::new(192, 168, 250, 10),
+            prefix: 24,
+            ethernet_mac: None,
+            profile: 0,
+            adapter: 0,
+            gateway: Ipv4Addr::new(192, 168, 250, 1),
+        }
+    }
     fn host_mask(self) -> Option<u32> {
         // The entire subnet, not just its selected address, must be inside one RFC 1918 block.
         if !(private_block(self.ip)?..=30).contains(&self.prefix) {
@@ -73,17 +134,19 @@ fn windows_text(text: &[u16]) -> String {
     let n = text.iter().position(|v| *v == 0).unwrap_or(text.len());
     String::from_utf16_lossy(&text[..n]).to_lowercase()
 }
-fn hardware_lan(a: &IP_ADAPTER_ADDRESSES_LH) -> bool {
+fn hardware_lan(a: &IP_ADAPTER_ADDRESSES_LH) -> Result<bool, DiscoveryError> {
     if a.OperStatus != IfOperStatusUp
         || a.TunnelType != TUNNEL_TYPE_NONE
         || !matches!(a.IfType, IF_TYPE_ETHERNET_CSMACD | IF_TYPE_IEEE80211)
     {
-        return false;
+        return Ok(false);
     }
     let mut row: MIB_IF_ROW2 = unsafe { std::mem::zeroed() };
     row.InterfaceLuid = a.Luid;
     if unsafe { GetIfEntry2(&mut row) } != 0 {
-        return false;
+        return Err(DiscoveryError::failure(
+            "Windows не смогла проверить физический интерфейс.",
+        ));
     }
     // netioapi.h: bit 0 HardwareInterface, 1 FilterInterface, 4 NotAuthenticated,
     // 5 NotMediaConnected, 6 Paused, 7 EndPointInterface.
@@ -97,12 +160,12 @@ fn hardware_lan(a: &IP_ADAPTER_ADDRESSES_LH) -> bool {
         || row.PhysicalAddressLength != 6
         || row.PhysicalAddress[..6].iter().all(|v| *v == 0)
     {
-        return false;
+        return Ok(false);
     }
     // Reject known virtual/overlay interfaces even when a driver's hardware flag is misleading.
     let desc = windows_text(&row.Description);
     let alias = windows_text(&row.Alias);
-    ![
+    Ok(![
         "virtual",
         "wireguard",
         "wintun",
@@ -117,7 +180,7 @@ fn hardware_lan(a: &IP_ADAPTER_ADDRESSES_LH) -> bool {
         "виртуальн",
     ]
     .iter()
-    .any(|needle| desc.contains(needle) || alias.contains(needle))
+    .any(|needle| desc.contains(needle) || alias.contains(needle)))
 }
 fn ipv4(s: &SOCKET_ADDRESS) -> Option<Ipv4Addr> {
     if s.lpSockaddr.is_null() || s.iSockaddrLength < (size_of::<SOCKADDR_IN>() as i32) {
@@ -131,7 +194,39 @@ fn ipv4(s: &SOCKET_ADDRESS) -> Option<Ipv4Addr> {
         unsafe { addr.sin_addr.S_un.S_addr }.to_ne_bytes(),
     ))
 }
+#[derive(Debug)]
+pub enum DiscoveryError {
+    Waiting(&'static str),
+    Failure(String),
+}
+impl From<String> for DiscoveryError {
+    fn from(s: String) -> Self {
+        Self::Failure(s)
+    }
+}
+impl From<&str> for DiscoveryError {
+    fn from(s: &str) -> Self {
+        Self::failure(s)
+    }
+}
+impl DiscoveryError {
+    pub fn failure(note: impl Into<String>) -> Self {
+        Self::Failure(note.into())
+    }
+    pub fn waiting(&self) -> bool {
+        matches!(self, Self::Waiting(_))
+    }
+    pub fn note(self) -> String {
+        match self {
+            Self::Waiting(s) => s.into(),
+            Self::Failure(s) => s,
+        }
+    }
+}
 pub fn discover() -> Result<Lan, String> {
+    classify().map_err(DiscoveryError::note)
+}
+pub fn classify() -> Result<Lan, DiscoveryError> {
     const FLAGS: u32 = GAA_FLAG_INCLUDE_GATEWAYS
         | GAA_FLAG_SKIP_ANYCAST
         | GAA_FLAG_SKIP_MULTICAST
@@ -142,7 +237,9 @@ pub fn discover() -> Result<Lan, String> {
     for _ in 0..4 {
         if bytes as usize > 8 * 1024 * 1024 || bytes < (size_of::<IP_ADAPTER_ADDRESSES_LH>() as u32)
         {
-            return Err("Windows вернула недопустимый размер списка интерфейсов".into());
+            return Err(DiscoveryError::failure(
+                "Windows вернула недопустимый размер списка интерфейсов.",
+            ));
         }
         // u64-aligned allocation, retained while traversing the linked lists Windows wrote into it.
         let mut storage = vec![0u64; (bytes as usize).div_ceil(8)];
@@ -159,17 +256,20 @@ pub fn discover() -> Result<Lan, String> {
         if r == OVERFLOW {
             continue;
         }
+        if r == windows_sys::Win32::Foundation::ERROR_NO_DATA {
+            return Err(DiscoveryError::Waiting("Ожидание адреса домашней сети."));
+        }
         if r != 0 {
-            return Err(format!(
+            return Err(DiscoveryError::failure(format!(
                 "Не удалось получить активные IPv4-интерфейсы Windows: {r}"
-            ));
+            )));
         }
         let mut candidates = BTreeSet::new();
         let mut cursor = first;
         while !cursor.is_null() {
             let a = unsafe { &*cursor };
             cursor = a.Next;
-            if !hardware_lan(a) {
+            if !hardware_lan(a)? {
                 continue;
             }
             let mut gates = Vec::new();
@@ -199,27 +299,217 @@ pub fn discover() -> Result<Lan, String> {
                 let lan = Lan {
                     ip,
                     prefix: e.OnLinkPrefixLength,
+                    profile: 0,
+                    adapter: 0,
+                    gateway: Ipv4Addr::UNSPECIFIED,
                     ethernet_mac: (a.IfType == IF_TYPE_ETHERNET_CSMACD
                         && a.PhysicalAddressLength == 6)
                         .then(|| <[u8; 6]>::try_from(&a.PhysicalAddress[..6]).ok())
                         .flatten()
                         .and_then(valid_ethernet_mac),
                 };
-                if gates.iter().any(|gw| valid_gateway(lan, *gw)) {
-                    candidates.insert((iface, u32::from(ip), lan.prefix, lan.ethernet_mac));
+                for gw in gates.iter().filter(|gw| valid_gateway(lan, **gw)) {
+                    candidates.insert((iface, ip, lan.prefix, lan.ethernet_mac, *gw));
                 }
             }
         }
         // Multiple interfaces are ambiguous even if both use the same subnet/address.
         let mut it = candidates.into_iter();
         return match(it.next(),it.next()){
-            (Some((_,ip,prefix,ethernet_mac)),None)=>Ok(Lan{ip:ip.into(),prefix,ethernet_mac}),
-            (None,_)=>Err("Не найдена активная физическая Ethernet/Wi-Fi сеть с частным IPv4 и шлюзом в той же подсети.".into()),
-            _=>Err("Есть несколько подходящих физических IPv4-интерфейсов или адресов. Оставьте одну домашнюю сеть.".into()),
+            (Some((iface,ip,prefix,ethernet_mac,gateway)),None)=>{
+                let (adapter,profile) = private_profile(iface).ok_or_else(||DiscoveryError::failure("Windows не смогла подтвердить профиль сети (NLM). Доступ закрыт, проверка будет повторена."))??;
+                Ok(Lan{ip,prefix,ethernet_mac,gateway,adapter,profile})
+            },
+            (None,_)=>Err(DiscoveryError::Waiting("Не найдена активная физическая Ethernet/Wi-Fi сеть с частным IPv4 и шлюзом в той же подсети.")),
+            _=>Err(DiscoveryError::Waiting("Есть несколько подходящих физических IPv4-интерфейсов или адресов. Оставьте одну домашнюю сеть.")),
         };
     }
-    Err("Конфигурация сети меняется, попробуйте ещё раз.".into())
+    Err(DiscoveryError::failure(
+        "Windows не вернула устойчивый снимок сетевых интерфейсов. Проверка будет повторена.",
+    ))
 }
+// Network List Manager (netlistmgr.h): identify the actual Windows profile attached
+// to this adapter. Private IPv4 addresses also occur in public Wi-Fi and are not trust.
+fn private_profile(index: u32) -> Option<Result<(u128, u128), DiscoveryError>> {
+    use windows_sys::core::GUID;
+    type H = *mut std::ffi::c_void;
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(p: H, mode: u32) -> i32;
+        fn CoUninitialize();
+        fn CoCreateInstance(
+            c: *const GUID,
+            outer: H,
+            context: u32,
+            i: *const GUID,
+            out: *mut H,
+        ) -> i32;
+    }
+    struct Apartment;
+    impl Drop for Apartment {
+        fn drop(&mut self) {
+            unsafe { CoUninitialize() }
+        }
+    }
+    // Minimal typed COM slots from INetworkListManager, IEnumNetworkConnections,
+    // INetworkConnection and INetwork; each acquired pointer owns one reference.
+    struct Ptr(H);
+    impl Ptr {
+        unsafe fn slot(&self, n: usize) -> *const () {
+            *(*(self.0 as *const *const *const ())).add(n)
+        }
+        unsafe fn object(&self, n: usize) -> Option<Ptr> {
+            let get: unsafe extern "system" fn(H, *mut H) -> i32 =
+                std::mem::transmute(self.slot(n));
+            let mut out = std::ptr::null_mut();
+            (get(self.0, &mut out) >= 0 && !out.is_null()).then(|| Ptr(out))
+        }
+        unsafe fn guid(&self, n: usize) -> Option<u128> {
+            let get: unsafe extern "system" fn(H, *mut GUID) -> i32 =
+                std::mem::transmute(self.slot(n));
+            let mut out = std::mem::zeroed();
+            (get(self.0, &mut out) >= 0).then(|| number(out))
+        }
+    }
+    impl Drop for Ptr {
+        fn drop(&mut self) {
+            unsafe {
+                let release: unsafe extern "system" fn(H) -> u32 =
+                    std::mem::transmute(self.slot(2));
+                release(self.0);
+            }
+        }
+    }
+    fn number(g: GUID) -> u128 {
+        (u128::from(g.data1) << 96)
+            | (u128::from(g.data2) << 80)
+            | (u128::from(g.data3) << 64)
+            | u128::from(u64::from_be_bytes(g.data4))
+    }
+    unsafe {
+        let mut luid = std::mem::zeroed();
+        let mut ag = std::mem::zeroed();
+        if ConvertInterfaceIndexToLuid(index, &mut luid) != 0
+            || ConvertInterfaceLuidToGuid(&luid, &mut ag) != 0
+        {
+            return None;
+        }
+        let adapter = number(ag);
+        if adapter == 0 || CoInitializeEx(std::ptr::null_mut(), 0) < 0 {
+            return None;
+        }
+        let _apartment = Apartment;
+        let cls = GUID::from_u128(0xdcb00c01_570f_4a9b_8d69_199fdba5723b);
+        let iid = GUID::from_u128(0xdcb00000_570f_4a9b_8d69_199fdba5723b);
+        let mut raw = std::ptr::null_mut();
+        if CoCreateInstance(&cls, std::ptr::null_mut(), 1 | 4, &iid, &mut raw) < 0 || raw.is_null()
+        {
+            return None;
+        }
+        let manager = Ptr(raw);
+        let items = manager.object(9)?; // GetNetworkConnections
+        let next: unsafe extern "system" fn(H, u32, *mut H, *mut u32) -> i32 =
+            std::mem::transmute(items.slot(8));
+        let mut matched = None;
+        for _ in 0..256 {
+            let mut c = std::ptr::null_mut();
+            let mut count = 0;
+            match next(items.0, 1, &mut c, &mut count) {
+                1 => return matched.map(Ok),
+                0 if count == 1 && !c.is_null() => (),
+                _ => return None,
+            }
+            let c = Ptr(c);
+            if c.guid(12)? != adapter {
+                continue;
+            } // GetAdapterId
+            let net = c.object(7)?; // GetNetwork
+            let category: unsafe extern "system" fn(H, *mut i32) -> i32 =
+                std::mem::transmute(net.slot(18));
+            let mut cat = 0;
+            let cat = (category(net.0, &mut cat) >= 0).then_some(cat);
+            if let Err(e) = category_policy(cat) {
+                return Some(Err(e));
+            }
+            matched = Some(private_match(matched, adapter, net.guid(11)?, cat)?);
+        }
+        None
+    }
+}
+
+fn category_policy(value: Option<i32>) -> Result<(), DiscoveryError> {
+    match value{
+        Some(1)=>Ok(()),
+        Some(0|2)=>Err(DiscoveryError::Waiting("В Windows нужен профиль «Частная» для домашнего Ethernet/Wi-Fi. Публичные и доменные сети не обслуживаются.")),
+        _=>Err(DiscoveryError::failure("Windows не смогла классифицировать профиль адаптера.")),
+    }
+}
+fn private_match(
+    matched: Option<(u128, u128)>,
+    adapter: u128,
+    profile: u128,
+    category: Option<i32>,
+) -> Option<(u128, u128)> {
+    (category == Some(1)
+        && adapter != 0
+        && profile != 0
+        && matched.is_none_or(|v| v == (adapter, profile)))
+    .then_some((adapter, profile))
+}
+
+static CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+pub struct Changes([windows_sys::Win32::Foundation::HANDLE; 2]);
+impl Changes {
+    pub fn register() -> Self {
+        unsafe extern "system" fn ip(
+            _: *const std::ffi::c_void,
+            _: *const MIB_UNICASTIPADDRESS_ROW,
+            _: MIB_NOTIFICATION_TYPE,
+        ) {
+            CHANGED.notify_one();
+        }
+        unsafe extern "system" fn interface(
+            _: *const std::ffi::c_void,
+            _: *const MIB_IPINTERFACE_ROW,
+            _: MIB_NOTIFICATION_TYPE,
+        ) {
+            CHANGED.notify_one();
+        }
+        let mut handles = [std::ptr::null_mut(); 2];
+        unsafe {
+            let _ = NotifyUnicastIpAddressChange(
+                AF_INET,
+                Some(ip),
+                std::ptr::null(),
+                0,
+                &mut handles[0],
+            );
+            let _ = NotifyIpInterfaceChange(
+                AF_INET,
+                Some(interface),
+                std::ptr::null(),
+                0,
+                &mut handles[1],
+            );
+        }
+        Self(handles)
+    }
+    pub async fn wait(&self) {
+        CHANGED.notified().await
+    }
+}
+impl Drop for Changes {
+    fn drop(&mut self) {
+        for h in self.0 {
+            if !h.is_null() {
+                unsafe {
+                    CancelMibChangeNotify2(h);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,7 +520,41 @@ mod tests {
         Lan {
             ip: ip.parse().unwrap(),
             prefix,
-            ethernet_mac: None,
+            ..Lan::fixture()
+        }
+    }
+    #[test]
+    fn private_profile_and_dhcp_scope_do_not_widen_trust() {
+        assert!(category_policy(Some(1)).is_ok());
+        for v in [Some(0), Some(2)] {
+            assert!(category_policy(v).unwrap_err().waiting())
+        }
+        for v in [None, Some(255)] {
+            assert!(!category_policy(v).unwrap_err().waiting())
+        }
+        assert_eq!(private_match(None, 1, 2, Some(1)), Some((1, 2)));
+        for unknown in [None, Some(0), Some(2), Some(-1)] {
+            assert!(private_match(None, 1, 2, unknown).is_none())
+        }
+        assert!(private_match(Some((1, 2)), 1, 3, Some(1)).is_none());
+        let mut a = Lan::fixture();
+        a.profile = 5;
+        a.adapter = 7;
+        let mut b = a;
+        b.ip = Ipv4Addr::new(192, 168, 250, 101);
+        assert!(a.same_home(b) && a.scope_key() == b.scope_key());
+        for other in [
+            Lan { prefix: 16, ..b },
+            Lan {
+                gateway: Ipv4Addr::new(192, 168, 250, 2),
+                ..b
+            },
+            Lan {
+                ip: Ipv4Addr::new(192, 168, 251, 101),
+                ..b
+            },
+        ] {
+            assert!(!a.same_home(other) && a.scope_key() != other.scope_key());
         }
     }
     #[test]

@@ -49,7 +49,7 @@ class Pairing private constructor(val origin: String, val host: String, val pin:
     }
 }
 
-class HttpFailure(val status:Int):Exception()
+class HttpFailure(val status:Int,val reason:String?=null):Exception()
 class PinTrust(private val p:Pairing):X509TrustManager {
     override fun getAcceptedIssuers():Array<X509Certificate> = emptyArray()
     override fun checkClientTrusted(chain:Array<out X509Certificate>?,authType:String?){throw CertificateException("Client certificate not supported")}
@@ -65,12 +65,13 @@ class PinTrust(private val p:Pairing):X509TrustManager {
     }
 }
 
-class RemoteApi(private val p:Pairing, private val open:(URL)->HttpsURLConnection) {
+internal fun interface BoundRoute { fun open(url:URL,downloadConsent:Boolean?):HttpsURLConnection }
+class RemoteApi internal constructor(private val p:Pairing, private val route:BoundRoute) {
+    internal constructor(p:Pairing,open:(URL)->HttpsURLConnection):this(p,BoundRoute{url,_->open(url)})
     private val ssl=SSLContext.getInstance("TLS").apply{init(null,arrayOf<TrustManager>(PinTrust(p)),null)}
     fun status()=call("/api/status",null)
     fun volume(value:Int)=call("/api/volume",JSONObject().put("percent", value.coerceIn(0,100)))
     fun mute(value:Boolean)=call("/api/volume",JSONObject().put("muted",value))
-    fun launch(id:String):JSONObject { require(id in setOf("calculator","notepad")); return call("/api/launch",JSONObject().put("id",id)) }
     fun prepare(action:String):String { require(action=="lock" || action=="shutdown")
         return call("/api/action/prepare",JSONObject().put("action",action)).getString("challenge").also{require(it.matches(Regex("[a-f0-9]{48,128}")))} }
     fun confirm(action:String,challenge:String):JSONObject { require(action=="lock" || action=="shutdown")
@@ -78,8 +79,8 @@ class RemoteApi(private val p:Pairing, private val open:(URL)->HttpsURLConnectio
         return call("/api/action/confirm",JSONObject().put("action",action).put("challenge",challenge)) }
     fun updateInfo():UpdateInfo=UpdateInfo.parse(call("/api/update/android",null))
     // Fetch only this fixed endpoint from the already paired, pinned origin. No arbitrary download URLs.
-    fun downloadUpdate(info:UpdateInfo,dest:java.io.File) {
-        val conn=open(URL(p.origin+"/api/update/android/apk"))
+    fun downloadUpdate(info:UpdateInfo,dest:java.io.File,allowMetered:Boolean=false) {
+        val conn=route.open(URL(p.origin+"/api/update/android/apk"),allowMetered)
         try{
             conn.sslSocketFactory=ssl.socketFactory; conn.instanceFollowRedirects=false;conn.useCaches=false
             conn.connectTimeout=4000; conn.readTimeout=16000; conn.requestMethod="GET"
@@ -93,7 +94,7 @@ class RemoteApi(private val p:Pairing, private val open:(URL)->HttpsURLConnectio
         }catch(e:Exception){dest.delete();throw e}finally{conn.disconnect()}
     }
     private fun call(path:String, body:JSONObject?):JSONObject{
-        val conn=open(URL(p.origin+path))
+        val conn=route.open(URL(p.origin+path),null)
         try {
             conn.sslSocketFactory=ssl.socketFactory // Hostname verification remains enabled.
             conn.instanceFollowRedirects=false
@@ -106,7 +107,14 @@ class RemoteApi(private val p:Pairing, private val open:(URL)->HttpsURLConnectio
                 conn.doOutput=true; conn.setRequestProperty("Content-Type","application/json")
                 conn.setFixedLengthStreamingMode(bytes.size); conn.outputStream.use{it.write(bytes)} }
             val code=conn.responseCode
-            if(code !in 200..299)throw HttpFailure(code)
+            if(code !in 200..299){
+                val reason=if(code==503)runCatching{conn.errorStream?.use{input->
+                    val out=java.io.ByteArrayOutputStream();val buf=ByteArray(512)
+                    while(true){val n=input.read(buf);if(n<0)break;if(out.size()+n>2048)return@use null;out.write(buf,0,n)}
+                    JSONObject(out.toString("UTF-8")).optString("error").takeIf{it in setOf("control_busy","action_unconfirmed","network_changed","network_unavailable")}
+                }}.getOrNull() else null
+                throw HttpFailure(code,reason)
+            }
             val out=java.io.ByteArrayOutputStream()
             conn.inputStream.use{input-> val buf=ByteArray(4096)
                 while(true){val n=input.read(buf); if(n<0)break; if(out.size()+n>65536)throw java.io.IOException("Oversized response"); out.write(buf,0,n)} }

@@ -48,3 +48,50 @@ pub fn restore() {
         }
     }
 }
+
+fn elevation_gate(elevation: Option<bool>) -> Result<(), String> {
+    match elevation {
+        Some(false) => Ok(()),
+        _ => Err("PC Buddy нельзя запускать с повышенными или непроверенными правами. Закройте окно и откройте приложение обычным способом, не от имени администратора.".into()),
+    }
+}
+
+/// Fail closed before probing a LAN, binding sockets or loading any real credentials.
+pub fn require_standard_token() -> Result<(), String> {
+    use windows_sys::Win32::{
+        Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY},
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+    let mut h = std::ptr::null_mut();
+    let elevation = unsafe {
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut h) == 0 {
+            None
+        } else {
+            let mut token: TOKEN_ELEVATION = std::mem::zeroed();
+            let bytes = std::mem::size_of_val(&token) as u32;
+            let mut written = 0;
+            let ok = GetTokenInformation(
+                h,
+                TokenElevation,
+                (&mut token as *mut TOKEN_ELEVATION).cast(),
+                bytes,
+                &mut written,
+            );
+            CloseHandle(h);
+            (ok != 0 && written == bytes).then_some(token.TokenIsElevated != 0)
+        }
+    };
+    elevation_gate(elevation)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn only_a_verified_standard_token_can_reach_real_mode() {
+        for (token, may_bind) in [(None, false), (Some(true), false), (Some(false), true)] {
+            let mut bound = false;
+            let _ = super::elevation_gate(token).map(|_| bound = true);
+            assert_eq!(bound, may_bind);
+        }
+    }
+}

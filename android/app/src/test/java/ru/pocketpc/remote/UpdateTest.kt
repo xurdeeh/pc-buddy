@@ -13,7 +13,8 @@ class UpdateTest {
     @Test fun mismatchedFilesNeverPass(){for(s in listOf("ab","abcd","abd")){val i=UpdateInfo.parse(manifest());assertThrows(IllegalArgumentException::class.java){i.copyAndVerify(ByteArrayInputStream(s.toByteArray()),ByteArrayOutputStream())}}}
     @Test fun metadataBoundsAndSyntax(){for(j in listOf(manifest().put("size",MAX_APK+1),manifest().put("size",-1),manifest().put("version_code",0),manifest().put("version_code",3.9),manifest().put("sha256","1".repeat(63)),manifest().put("version",""))){assertThrows(IllegalArgumentException::class.java){UpdateInfo.parse(j)}}}
     @Test fun measuredMoodsHaveDeterministicPriorityAndMissingValuesDoNotMeanIdle(){
-        assertEquals(Mood.NORMAL,moodFor(JSONObject()))
+        assertEquals(Mood.WAIT,moodFor(JSONObject()))
+        assertEquals(Mood.WAIT,moodFor(JSONObject().put("gpu_percent",99).put("gpu_temp_c",99).put("gpu_sample_age_ms",10000)))
         assertEquals(Mood.NORMAL,moodFor(JSONObject().put("cpu_percent",0)))
         val j=JSONObject().put("cpu_percent",4).put("gpu_percent",8);assertEquals(Mood.IDLE,moodFor(j))
         j.put("gpu_percent",88);assertEquals(Mood.LOAD,moodFor(j));j.put("cpu_temp_c",88);assertEquals(Mood.HOT,moodFor(j))

@@ -28,7 +28,7 @@ internal static class SensorAddon{
        if(file.Length!=bytes.Length)throw new IOException("Повреждён сохранённый компонент датчика.");
        using(var s=SHA256.Create()){if(BitConverter.ToString(s.ComputeHash(file)).Replace("-","")!=Brand.SensorHash)throw new IOException("Контрольная сумма сохранённого компонента не совпала.");}
        var psi=new ProcessStartInfo(path,remove?"--remove":""){UseShellExecute=false,WorkingDirectory=dir};
-       using(var pr=Process.Start(psi)){pr.WaitForExit();return pr.ExitCode;}
+       using(var pr=Process.Start(psi)){return pr.WaitForExit(240000)?pr.ExitCode:11;}
      }
    }
  }
@@ -44,6 +44,11 @@ internal static class SensorAddon{
      case 7:return "Настройка датчика не завершилась.";
      case 8:return "Ранее настроенный датчик не изменён. Автозапуск этого дополнения отключён.";
      case 9:return "Датчик не вернул свежую температуру. Новая задача не оставлена; прежняя конфигурация не изменена.";
+     case 10:return "Найдена неполная или несовместимая версия PawnIO. Драйвер не изменён. Восстановите официальный PawnIO 2.2.0, затем повторите настройку датчика.";
+     case 11:return "Время ожидания компонента истекло. Процесс не остановлен. Дождитесь завершения, прежде чем повторять. Основная программа работает без датчика.";
+     case 12:return "Файлы используются несколькими профилями Windows. Изменения не внесены. Согласуйте обновление датчика для всех профилей, включая неактивные.";
+     case 13:return "Драйвер PawnIO зарегистрирован, но не запущен. После его установки перезагрузите Windows; если это не поможет, проверьте официальную установку драйвера.";
+     case 15:return "Датчик завершился сразу после запуска. Фоновые повторы отключены, неудачные изменения отменены. Основная программа продолжает работать.";
      case 3010:return "Для завершения настройки датчика перезагрузите Windows.";
      default:return "Модуль датчика завершился с кодом "+code+".";
    }

@@ -4,7 +4,7 @@
 mod pair_tray;
 use qrcode::{Color, EcLevel, QrCode};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     mem::zeroed,
     ptr::{null, null_mut},
     sync::{
@@ -25,6 +25,7 @@ use windows_sys::Win32::{
 
 const COPY: u16 = 101;
 const REVEAL: u16 = 102;
+const SUMMARY: u16 = 103;
 const CLEAR_CLIP: usize = 1;
 const RESTORE: u32 = WM_APP + 31;
 const IDLE_NOTICE: &str =
@@ -79,22 +80,169 @@ impl Drop for DpiScope {
         }
     }
 }
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum Reveal {
+    Hidden,
+    Qr,
+    Text,
+}
+impl Reveal {
+    fn next(self) -> Self {
+        match self {
+            Self::Hidden => Self::Qr,
+            Self::Qr => Self::Text,
+            Self::Text => Self::Hidden,
+        }
+    }
+}
+fn button_name(id: u16, mode: Reveal) -> &'static str {
+    match (id, mode) {
+        (REVEAL, Reveal::Hidden) => "Показать QR",
+        (REVEAL, Reveal::Qr) => "Показать код",
+        (REVEAL, Reveal::Text) => "Скрыть код",
+        (_, Reveal::Hidden) => "Свернуть в трей",
+        (_, Reveal::Qr) => "Скрыть QR",
+        _ => "Скопировать код",
+    }
+}
+#[derive(Default)]
+struct Invite {
+    pairing: String,
+    address: String,
+    status: String,
+    code: Option<QrCode>,
+}
+impl Invite {
+    /// Speak only fixed descriptions. Free-form notes, URI, address and pairing never enter MSAA.
+    fn spoken_network(&self) -> &'static str {
+        let n = self.status.as_str();
+        if !self.pairing.is_empty() {
+            return if n == "Демо" {
+                "Тестовая сеть"
+            } else {
+                "ПК доступен в домашней сети"
+            };
+        }
+        if n.starts_with("Сеть недоступна: в Windows") {
+            "Нет связи: для домашней сети нужен профиль Windows «Частная»"
+        } else if n.starts_with("Не найдена активная физическая") {
+            "Нет связи: домашний Ethernet или Wi-Fi не найден"
+        } else if n.starts_with("Есть несколько подходящих") {
+            "Нет связи: обнаружено несколько домашних адаптеров"
+        } else if n.contains("другая сеть или адаптер") || n.starts_with("Другая сеть или адаптер")
+        {
+            "Нет связи: выбран другой сетевой адаптер"
+        } else if n.starts_with("Сетевой порт недоступен") || n.starts_with("Не удалось открыть")
+        {
+            "Нет связи: сетевой порт недоступен"
+        } else if n.starts_with("Пульт остановлен") {
+            "Пульт остановлен"
+        } else if n.starts_with("Профиль подключения") || n.contains("профилю подключения")
+        {
+            "Нет связи: профиль сопряжения недоступен"
+        } else if n.starts_with("Системные часы") || n.starts_with("Проверьте системные часы")
+        {
+            "Нет связи: проверьте дату и время Windows"
+        } else if n.starts_with("Ожидание")
+            || n.starts_with("Связь прервана")
+            || n.starts_with("Конфигурация сети меняется")
+        {
+            "Ожидание домашней сети"
+        } else {
+            "Домашняя сеть недоступна"
+        }
+    }
+    fn new(pairing: &str, address: &str, status: &str) -> Result<Self, String> {
+        if pairing.is_empty()
+            || pairing.len() > 2048
+            || pairing.chars().any(char::is_control)
+            || address.is_empty()
+            || address.len() > 255
+            || address.chars().any(char::is_control)
+        {
+            return Err("Некорректные данные подключения.".into());
+        }
+        Ok(Self {
+            pairing: pairing.into(),
+            address: address.into(),
+            status: status.into(),
+            code: None,
+        })
+    }
+}
 struct State {
     live: Live,
     hot: Cell<HWND>,
     demo_button_flags: u32,
-    code: QrCode,
-    pairing: String,
-    address: String,
+    invite: RefCell<Invite>,
+    network: Option<Arc<crate::server::NetworkView>>,
+    revision: Cell<Option<u64>>,
+    until: Cell<Option<Instant>>,
     stop: Arc<AtomicBool>,
     smoke: bool,
-    show: Cell<bool>,
+    mode: Cell<Reveal>,
     copied: Cell<Option<(u32, Instant)>>,
     tray: pair_tray::Tray,
     notice: Cell<&'static str>,
     dpi: Cell<u32>,
 }
 
+fn visible_invitation(
+    mode: Reveal,
+    until: Option<Instant>,
+    current: Option<u64>,
+    displayed: Option<u64>,
+    now: Instant,
+) -> Reveal {
+    if until.is_none_or(|t| now >= t) || current.is_some_and(|r| Some(r) != displayed) {
+        Reveal::Hidden
+    } else {
+        mode
+    }
+}
+impl State {
+    fn render_mode(&self) -> Reveal {
+        // WM_PRINTCLIENT or a queued paint can precede WM_TIMER after resume or reconnection.
+        visible_invitation(
+            self.mode.get(),
+            self.until.get(),
+            self.network.as_ref().map(|n| n.revision()),
+            self.revision.get(),
+            Instant::now(),
+        )
+    }
+}
+#[cfg(test)]
+#[test]
+fn print_client_suppresses_expired_or_replaced_invitation() {
+    let now = Instant::now();
+    for mode in [Reveal::Qr, Reveal::Text] {
+        assert_eq!(
+            visible_invitation(
+                mode,
+                Some(now + Duration::from_secs(60)),
+                Some(2),
+                Some(1),
+                now
+            ),
+            Reveal::Hidden
+        );
+        assert_eq!(
+            visible_invitation(mode, Some(now), Some(1), Some(1), now),
+            Reveal::Hidden
+        );
+        assert_eq!(
+            visible_invitation(
+                mode,
+                Some(now + Duration::from_secs(1)),
+                Some(1),
+                Some(1),
+                now
+            ),
+            mode
+        );
+    }
+}
 struct Mem(HGLOBAL);
 impl Mem {
     fn new(bytes: &[u8]) -> Result<Self, ()> {
@@ -185,9 +333,132 @@ fn clear_own_copy(hwnd: HWND, s: &State) {
     }
 }
 
-fn dpi(hwnd: HWND) -> u32 {
-    unsafe { GetDpiForWindow(hwnd).max(96) }
+fn layout_dpi(native: u32, w: i32, h: i32) -> u32 {
+    if w <= 0 || h <= 0 {
+        return native;
+    }
+    native
+        .min((w as u32 * 96 / 710).max(64))
+        .min((h as u32 * 96 / 488).max(64))
 }
+fn dpi(hwnd: HWND) -> u32 {
+    unsafe {
+        let mut r: RECT = zeroed();
+        GetClientRect(hwnd, &mut r);
+        layout_dpi(GetDpiForWindow(hwnd).max(96), r.right, r.bottom)
+    }
+}
+unsafe fn work_area(hwnd: HWND) -> RECT {
+    let mut mi: MONITORINFO = zeroed();
+    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY), &mut mi) != 0 {
+        mi.rcWork
+    } else {
+        rect(
+            0,
+            0,
+            GetSystemMetrics(SM_CXSCREEN),
+            GetSystemMetrics(SM_CYSCREEN),
+        )
+    }
+}
+unsafe fn set_mode(hwnd: HWND, s: &State, mode: Reveal) {
+    // Drop the encoded QR as soon as the user stops showing it.
+    if mode != Reveal::Qr {
+        s.invite.borrow_mut().code = None;
+    }
+    s.mode.set(mode);
+    s.until
+        .set((mode != Reveal::Hidden).then(|| Instant::now() + Duration::from_secs(60)));
+    for id in [COPY, REVEAL] {
+        let b = GetDlgItem(hwnd, id as i32);
+        if !b.is_null() {
+            SetWindowTextW(b, wide(button_name(id, mode)).as_ptr());
+            InvalidateRect(b, null(), 0);
+        }
+    }
+    InvalidateRect(hwnd, null(), 0);
+}
+unsafe fn apply_network_state(hwnd: HWND, s: &State, revision: u64, invite: Invite) {
+    *s.invite.borrow_mut() = invite;
+    s.revision.set(Some(revision));
+    clear_own_copy(hwnd, s);
+    set_mode(hwnd, s, Reveal::Hidden);
+    let b = GetDlgItem(hwnd, REVEAL as i32);
+    if !b.is_null() {
+        enable_button(b, !s.invite.borrow().pairing.is_empty());
+    }
+    update_accessible(hwnd, &s.live.value.get());
+}
+unsafe fn refresh_invite(hwnd: HWND, s: &State) {
+    if let Some(net) = &s.network {
+        if s.revision.get() != Some(net.revision()) {
+            let (revision, pair, status) = net.snapshot();
+            let invite = pair
+                .and_then(|(p, a)| Invite::new(&p, &a, &status).ok())
+                .unwrap_or(Invite {
+                    status,
+                    ..Default::default()
+                });
+            apply_network_state(hwnd, s, revision, invite);
+        }
+    }
+    if s.until.get().is_some_and(|t| Instant::now() >= t) {
+        set_mode(hwnd, s, Reveal::Hidden);
+    }
+}
+unsafe fn enable_button(hwnd: HWND, enabled: bool) {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn EnableWindow(hwnd: HWND, enable: i32) -> i32;
+    }
+    EnableWindow(hwnd, enabled as i32);
+}
+unsafe fn update_accessible(hwnd: HWND, v: &Reading) {
+    let b = GetDlgItem(hwnd, SUMMARY as i32);
+    if b.is_null() {
+        return;
+    }
+    let percent = |v: Option<f64>| {
+        v.map(|n| format!("{n:.0}%"))
+            .unwrap_or_else(|| "нет данных".into())
+    };
+    let temp = |v: Option<f64>| {
+        v.map(|n| format!("{n:.0} °C"))
+            .unwrap_or_else(|| "нет датчика".into())
+    };
+    let memory = |m: Option<(u64, u64)>| {
+        m.map(|(u, t)| {
+            format!(
+                "{} из {} ГиБ",
+                decimal(u as f64 / 1073741824.),
+                decimal(t as f64 / 1073741824.)
+            )
+        })
+        .unwrap_or_else(|| "нет данных".into())
+    };
+    let g = if v.gpu_stale {
+        "данные устарели".into()
+    } else {
+        format!("{}, {}", percent(v.gpu), temp(v.gt))
+    };
+    let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const State;
+    let hint = state.as_ref().map_or("", |s| s.notice.get());
+    let network = state.as_ref().map_or("Домашняя сеть недоступна", |s| {
+        s.invite.borrow().spoken_network()
+    });
+    let text = format!(
+        "{network}. {}. ЦП {}, {}. ГП {}. ОЗУ {}. Видеопамять {}. {hint}",
+        v.text(),
+        percent(v.cpu),
+        temp(v.ct),
+        g,
+        memory(v.ram),
+        memory(v.vram)
+    );
+    SetWindowTextW(b, wide(&text).as_ptr());
+}
+
 unsafe fn brush(dc: HDC, r: &RECT, color: u32) {
     // DC_BRUSH remains system-owned.
     SetDCBrushColor(dc, color);
@@ -369,7 +640,7 @@ unsafe extern "system" {
 unsafe fn paint(hwnd: HWND, dc: HDC, s: &State) {
     let mut r: RECT = zeroed();
     GetClientRect(hwnd, &mut r);
-    panel(dc, r.right, r.bottom, dpi(hwnd), s, false);
+    panel(dc, r.right, r.bottom, dpi(hwnd), s, false, false);
 }
 
 unsafe fn paint_frame(hwnd: HWND, dc: HDC, area: RECT, s: &State) {
@@ -397,14 +668,15 @@ unsafe fn paint_frame(hwnd: HWND, dc: HDC, area: RECT, s: &State) {
         paint(hwnd, dc, s);
         return;
     }
-    let bmp = CreateCompatibleBitmap(dc, r.right, r.bottom);
+    let header = area.bottom <= lower_y(r.bottom, d);
+    let bmp = CreateCompatibleBitmap(dc, r.right, if header { area.bottom } else { r.bottom });
     if bmp.is_null() {
         DeleteDC(mem);
         paint(hwnd, dc, s);
         return;
     }
     let old = SelectObject(mem, bmp);
-    panel(mem, r.right, r.bottom, d, s, false);
+    panel(mem, r.right, r.bottom, d, s, false, header);
     BitBlt(
         dc,
         area.left,
@@ -421,6 +693,7 @@ unsafe fn paint_frame(hwnd: HWND, dc: HDC, area: RECT, s: &State) {
     DeleteDC(mem);
 }
 unsafe fn show_panel(hwnd: HWND, s: &State) {
+    refresh_invite(hwnd, s);
     if s.smoke {
         // A demo window is off the virtual desktop and never acquires the user's focus.
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -447,27 +720,25 @@ unsafe fn show_panel(hwnd: HWND, s: &State) {
         SetForegroundWindow(hwnd);
         if s.live.closed.replace(false) {
             s.live.last.set(None);
+            s.live.received.set(None);
+            s.live.value.set(Reading::default());
+            update_accessible(hwnd, &s.live.value.get());
             s.live.tick(hwnd);
-            SetTimer(hwnd, ANIM, 160, None);
+            SetTimer(hwnd, ANIM, s.live.next_tick_ms(), None);
         }
     }
 }
 unsafe fn hide_panel(hwnd: HWND, s: &State) {
+    set_mode(hwnd, s, Reveal::Hidden);
     if s.tray.ensure(hwnd) {
-        // Re-opening doesn't expose the manually revealed pairing string.
-        s.show.set(false);
-        let b = GetDlgItem(hwnd, REVEAL as i32);
-        if !b.is_null() {
-            SetWindowTextW(b, wide("Показать код").as_ptr());
-        }
-        let second = GetDlgItem(hwnd, COPY as i32);
-        if !second.is_null() {
-            SetWindowTextW(second, wide("Свернуть в трей").as_ptr());
-        }
         set_hot(s, null_mut());
         s.live.closed.set(true);
         KillTimer(hwnd, ANIM);
         ShowWindow(hwnd, SW_HIDE);
+        if s.network.is_some() {
+            *s.invite.borrow_mut() = Invite::default();
+            s.revision.set(None);
+        }
     } else {
         s.notice.set(NO_TRAY);
         show_panel(hwnd, s);
@@ -554,12 +825,30 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_ERASEBKGND => 1,
         WM_DRAWITEM if lp != 0 => {
             let it = &*(lp as *const OwnerDraw);
+            if it.id == SUMMARY as u32 {
+                brush(it.dc, &it.area, BG);
+                label(
+                    it.dc,
+                    it.area,
+                    if s.smoke {
+                        "Демо · QR-код не даёт доступа к ПК"
+                    } else {
+                        s.notice.get()
+                    },
+                    px(dpi(hwnd), 12),
+                    400,
+                    MUTED,
+                    DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+                    false,
+                );
+                return 1;
+            }
             if it.ty == 4 && [COPY, REVEAL].contains(&(it.id as u16)) {
                 button(
                     it.dc,
                     it.area,
                     it.id as u16,
-                    s.show.get(),
+                    s.mode.get(),
                     (it.flags & !SF_HOT) | if s.hot.get() == it.window { SF_HOT } else { 0 },
                     dpi(hwnd),
                 );
@@ -615,26 +904,43 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_GETMINMAXINFO => {
             let m = &mut *(lp as *mut MINMAXINFO);
-            let d = dpi(hwnd);
-            m.ptMinTrackSize.x = px(d, 748);
-            m.ptMinTrackSize.y = px(d, 536);
+            let area = work_area(hwnd);
+            let d = GetDpiForWindow(hwnd).max(96).min(120);
+            m.ptMinTrackSize.x = px(d, 744).min(area.right - area.left);
+            m.ptMinTrackSize.y = px(d, 532).min(area.bottom - area.top);
             0
         }
         WM_COMMAND => {
             if ((wp >> 16) & 0xffff) != 0 {
                 return 0;
             }
+            let previous = s.mode.get();
+            refresh_invite(hwnd, s);
+            if s.mode.get() != previous {
+                return 0;
+            }
             match wp as u16 {
-                COPY if !s.show.get() && lp != 0 && GetDlgItem(hwnd, COPY as i32) == lp as HWND => {
+                COPY if s.mode.get() == Reveal::Hidden
+                    && lp != 0
+                    && GetDlgItem(hwnd, COPY as i32) == lp as HWND =>
+                {
                     hide_panel(hwnd, s);
                     return 0;
                 }
-                COPY if s.show.get()
+                COPY if s.mode.get() == Reveal::Qr
+                    && lp != 0
+                    && GetDlgItem(hwnd, COPY as i32) == lp as HWND =>
+                {
+                    set_mode(hwnd, s, Reveal::Hidden);
+                    return 0;
+                }
+                COPY if s.mode.get() == Reveal::Text
                     && !s.smoke
                     && lp != 0
                     && GetDlgItem(hwnd, COPY as i32) == lp as HWND =>
                 {
-                    match copy_local(hwnd, &s.pairing) {
+                    let pairing = s.invite.borrow().pairing.clone();
+                    match copy_local(hwnd, &pairing) {
                         Ok(stamp) => {
                             s.copied.set(Some((stamp, Instant::now())));
                             // No periodic server/tray polling: arm only for an intentional clipboard copy.
@@ -654,30 +960,21 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     }
                 }
                 REVEAL if lp != 0 && GetDlgItem(hwnd, REVEAL as i32) == lp as HWND => {
-                    s.show.set(!s.show.get());
-                    let other = GetDlgItem(hwnd, COPY as i32);
-                    if !other.is_null() {
-                        SetWindowTextW(
-                            other,
-                            wide(if s.show.get() {
-                                "Скопировать код"
-                            } else {
-                                "Свернуть в трей"
-                            })
-                            .as_ptr(),
-                        );
-                        InvalidateRect(other, null(), 0);
+                    if s.invite.borrow().pairing.is_empty() {
+                        return 0;
                     }
-                    InvalidateRect(lp as HWND, null(), 0);
-                    SetWindowTextW(
-                        lp as HWND,
-                        wide(if s.show.get() {
-                            "Показать QR"
-                        } else {
-                            "Показать код"
-                        })
-                        .as_ptr(),
-                    );
+                    let next = s.mode.get().next();
+                    if next == Reveal::Qr {
+                        let mut invite = s.invite.borrow_mut();
+                        let Ok(q) = QrCode::with_error_correction_level(
+                            invite.pairing.as_bytes(),
+                            EcLevel::M,
+                        ) else {
+                            return 0;
+                        };
+                        invite.code = Some(q);
+                    }
+                    set_mode(hwnd, s, next);
                 }
                 _ => {}
             }
@@ -686,7 +983,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_TIMER if wp == ANIM => {
             if !s.smoke {
-                s.live.tick(hwnd);
+                if !s.live.closed.get() {
+                    refresh_invite(hwnd, s);
+                    s.live.tick(hwnd);
+                    SetTimer(hwnd, ANIM, s.live.next_tick_ms(), None);
+                }
             }
             0
         }
@@ -825,8 +1126,119 @@ unsafe fn test_button_feedback(parent: HWND, s: &State) -> Result<(), String> {
     Ok(())
 }
 
+/// Exercise the Windows accessibility provider, not only raw HWND text. This runs
+/// only on the synthetic self-test panel. No speech or interaction with other apps.
+unsafe fn accessible_summary(hwnd: HWND) -> Result<String, String> {
+    type Raw = *mut std::ffi::c_void;
+    #[repr(C)]
+    struct Guid {
+        a: u32,
+        b: u16,
+        c: u16,
+        d: [u8; 8],
+    }
+    #[repr(C)]
+    struct Variant {
+        header: [u16; 4],
+        data: [usize; 2],
+    }
+    #[link(name = "oleacc")]
+    unsafe extern "system" {
+        fn AccessibleObjectFromWindow(hwnd: HWND, id: u32, iid: *const Guid, out: *mut Raw) -> i32;
+    }
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(p: Raw, m: u32) -> i32;
+        fn CoUninitialize();
+    }
+    #[link(name = "oleaut32")]
+    unsafe extern "system" {
+        fn SysStringLen(p: *const u16) -> u32;
+        fn SysFreeString(p: *mut u16);
+    }
+    let co = CoInitializeEx(null_mut(), 2);
+    if co < 0 && co != 0x80010106u32 as i32 {
+        return Err("MSAA: COM недоступен".into());
+    }
+    struct Apartment(bool);
+    impl Drop for Apartment {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() }
+            }
+        }
+    }
+    let _apartment = Apartment(co >= 0);
+    let id = Guid {
+        a: 0x618736e0,
+        b: 0x3c3d,
+        c: 0x11cf,
+        d: [0x81, 0x0c, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71],
+    };
+    let mut object: Raw = null_mut();
+    let hr = AccessibleObjectFromWindow(hwnd, 0xffff_fffc, &id, &mut object);
+    if hr < 0 || object.is_null() {
+        return Err(format!("MSAA: нет провайдера ({hr:x})"));
+    }
+    let vtable = *(object as *const *const Raw);
+    let release: unsafe extern "system" fn(Raw) -> u32 = std::mem::transmute(*vtable.add(2));
+    let name: unsafe extern "system" fn(Raw, Variant, *mut *mut u16) -> i32 =
+        std::mem::transmute(*vtable.add(10));
+    let mut bstr = null_mut();
+    let hr = name(
+        object,
+        Variant {
+            header: [3, 0, 0, 0],
+            data: [0, 0],
+        },
+        &mut bstr,
+    );
+    let value = if hr >= 0 && !bstr.is_null() {
+        String::from_utf16_lossy(std::slice::from_raw_parts(
+            bstr,
+            SysStringLen(bstr) as usize,
+        ))
+    } else {
+        String::new()
+    };
+    SysFreeString(bstr);
+    release(object);
+    Ok(value)
+}
 unsafe fn gui_smoke(hwnd: HWND, s: &State) -> Result<(), String> {
     test_button_feedback(hwnd, s)?;
+    let first = GetNextDlgTabItem(hwnd, null_mut(), 0);
+    let next = GetNextDlgTabItem(hwnd, first, 0);
+    if first != GetDlgItem(hwnd, REVEAL as i32)
+        || next != GetDlgItem(hwnd, COPY as i32)
+        || GetNextDlgTabItem(hwnd, next, 1) != first
+    {
+        return Err("Порядок клавиатурного фокуса не соответствует кнопкам".into());
+    }
+    let summary = GetDlgItem(hwnd, SUMMARY as i32);
+    // Change only this off-screen demo window. The same transition updates MSAA in production.
+    let saved = s.invite.replace(Invite::default());
+    let revision = s.revision.get();
+    apply_network_state(
+        hwnd,
+        s,
+        7,
+        Invite {
+            status: "Сетевой порт недоступен. pcr1:DEMO-PRIVATE https://192.0.2.1".into(),
+            ..Default::default()
+        },
+    );
+    let offline = accessible_summary(summary)?;
+    apply_network_state(hwnd, s, 8, saved);
+    s.revision.set(revision);
+    let a11y = accessible_summary(summary)?;
+    if !offline.contains("сетевой порт недоступен")
+        || offline.contains("DEMO-PRIVATE")
+        || offline.contains("192.0.2.")
+        || !a11y.contains("Тестовая сеть")
+    {
+        return Err("MSAA: неверное состояние домашней сети".into());
+    }
     let mut r: RECT = zeroed();
     GetClientRect(hwnd, &mut r);
     let screen = GetDC(hwnd);
@@ -847,9 +1259,26 @@ unsafe fn gui_smoke(hwnd: HWND, s: &State) -> Result<(), String> {
     }
     let saved = SelectObject(dc, bmp);
     SendMessageW(hwnd, WM_PRINTCLIENT, dc as WPARAM, 0);
-    let q = qrbox(r.right, r.bottom, dpi(hwnd), s.code.width());
+    let btn = GetDlgItem(hwnd, REVEAL as i32);
+    let mut name = [0u16; 512];
+    let ntext = GetWindowTextW(summary, name.as_mut_ptr(), name.len() as i32);
+    let name = String::from_utf16_lossy(&name[..ntext.max(0) as usize]);
+    let hidden = a11y.contains("ОЗУ")
+        && a11y.contains("46 °C")
+        && !a11y.contains("non-pairing")
+        && s.mode.get() == Reveal::Hidden
+        && s.invite.borrow().code.is_none()
+        && name.contains("ОЗУ")
+        && !name.contains("non-pairing");
+    SendMessageW(btn, WM_KEYDOWN, 0x20, 0);
+    SendMessageW(btn, WM_KEYUP, 0x20, 0);
+    let data = s.invite.borrow();
+    let code = data.code.as_ref().ok_or("Нет QR после нажатия")?;
+    let q = qrbox(r.right, r.bottom, dpi(hwnd), code.width());
+    let was_hidden = GetPixel(dc, q.left - 2 * q.step, q.top - 2 * q.step) != WHITE;
+    SendMessageW(hwnd, WM_PRINTCLIENT, dc as WPARAM, 0);
     // Read every module back from the actual window paint, plus the 4-module quiet zone.
-    let n = s.code.width() as i32;
+    let n = code.width() as i32;
     let ok = (q.step >= 1)
         && (-4..n + 4).all(|y| {
             (-4..n + 4).all(|x| {
@@ -857,7 +1286,7 @@ unsafe fn gui_smoke(hwnd: HWND, s: &State) -> Result<(), String> {
                     && y >= 0
                     && x < n
                     && y < n
-                    && s.code[(x as usize, y as usize)] == Color::Dark;
+                    && code[(x as usize, y as usize)] == Color::Dark;
                 GetPixel(
                     dc,
                     q.left + x * q.step + q.step / 2,
@@ -865,10 +1294,33 @@ unsafe fn gui_smoke(hwnd: HWND, s: &State) -> Result<(), String> {
                 ) == if dark { 0 } else { 0x00ff_ffff }
             })
         });
+    // Repeated metric-only redraws must not touch the invitation or leak GDI handles.
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetGuiResources(p: isize, kind: u32) -> u32;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> isize;
+    }
+    let (x, y) = (q.left - 2 * q.step, q.top - 2 * q.step);
+    let canary = rgb(255, 0, 255);
+    SetPixel(dc, x, y, canary);
+    let gdi_before = GetGuiResources(GetCurrentProcess(), 0);
+    let header = rect(0, 0, r.right, lower_y(r.bottom, dpi(hwnd)));
+    for _ in 0..16 {
+        paint_frame(hwnd, dc, header, s);
+    }
+    let gdi_after = GetGuiResources(GetCurrentProcess(), 0);
+    let header_ok = GetPixel(dc, x, y) == canary && gdi_after <= gdi_before + 2;
     SelectObject(dc, saved);
     DeleteObject(bmp);
     DeleteDC(dc);
-    if !ok {
+    drop(data);
+    if !header_ok {
+        return Err("Перерисовка метрик изменила область кода или оставила объекты GDI".into());
+    }
+    if !hidden || !was_hidden || !ok {
         return Err("Проверка настоящего окна: QR или белое поле не совпали с образцом.".into());
     }
     let btn = GetDlgItem(hwnd, REVEAL as i32);
@@ -876,13 +1328,23 @@ unsafe fn gui_smoke(hwnd: HWND, s: &State) -> Result<(), String> {
         return Err("Нет кнопки показа кода".into());
     }
     SendMessageW(hwnd, WM_COMMAND, REVEAL as usize, btn as isize);
-    if !s.show.get() {
+    if s.mode.get() != Reveal::Text {
         return Err("Окно не открыло ручной код".into());
     }
     SendMessageW(hwnd, WM_COMMAND, REVEAL as usize, btn as isize);
-    if s.show.get() {
-        return Err("Окно не вернулось к QR".into());
+    if s.mode.get() != Reveal::Hidden {
+        return Err("Код не скрыт".into());
     }
+    SendMessageW(hwnd, WM_COMMAND, REVEAL as usize, btn as isize);
+    s.until.set(Some(Instant::now()));
+    if s.render_mode() != Reveal::Hidden {
+        return Err("Печать окна не скрыла истёкший код".into());
+    }
+    refresh_invite(hwnd, s);
+    if s.mode.get() != Reveal::Hidden || s.invite.borrow().code.is_some() {
+        return Err("QR не скрыт по таймеру".into());
+    }
+    SendMessageW(hwnd, WM_COMMAND, REVEAL as usize, btn as isize);
     Ok(())
 }
 fn run_mode(
@@ -891,26 +1353,25 @@ fn run_mode(
     stopped: Arc<AtomicBool>,
     smoke: bool,
     start_hidden: bool,
+    network: Option<Arc<crate::server::NetworkView>>,
 ) -> Result<(), String> {
     let _stop = StopGuard(stopped.clone());
-    if pairing.is_empty() || pairing.len() > 2048 || pairing.chars().any(|c| c.is_control()) {
-        return Err("Некорректный код подключения.".into());
-    }
-    if address.is_empty() || address.len() > 255 || address.chars().any(|c| c.is_control()) {
-        return Err("Некорректный адрес ПК.".into());
-    }
-    let code = QrCode::with_error_correction_level(pairing.as_bytes(), EcLevel::M)
-        .map_err(|_| "Код подключения слишком велик для QR.".to_owned())?;
+    let invite = if network.is_some() {
+        Invite::default()
+    } else {
+        Invite::new(pairing, address, if smoke { "Демо" } else { "В сети" })?
+    };
     let state = Box::new(State {
         live: Live::new(smoke),
         hot: Cell::new(null_mut()),
         demo_button_flags: 0,
-        code,
-        pairing: pairing.to_owned(),
-        address: address.to_owned(),
+        invite: RefCell::new(invite),
+        network,
+        revision: Cell::new(None),
+        until: Cell::new(None),
         stop: stopped,
         smoke,
-        show: Cell::new(false),
+        mode: Cell::new(Reveal::Hidden),
         copied: Cell::new(None),
         tray: pair_tray::Tray::new(),
         notice: Cell::new("Только домашняя сеть. Крестик сворачивает пульт в трей."),
@@ -954,6 +1415,7 @@ fn run_mode(
         let mut wr = rect(0, 0, px(d, 960), px(d, 548));
         let style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
         AdjustWindowRectExForDpi(&mut wr, style, 0, WS_EX_CONTROLPARENT, d);
+        let available = work_area(null_mut());
         let win = CreateWindowExW(
             WS_EX_CONTROLPARENT
                 | if smoke {
@@ -974,8 +1436,8 @@ fn run_mode(
             } else {
                 CW_USEDEFAULT
             },
-            wr.right - wr.left,
-            wr.bottom - wr.top,
+            (wr.right - wr.left).min(available.right - available.left),
+            (wr.bottom - wr.top).min(available.bottom - available.top),
             null_mut(),
             null_mut(),
             instance,
@@ -1000,8 +1462,10 @@ fn run_mode(
         for (attr, col) in [(34u32, rgb(109, 79, 159)), (35, BG), (36, HEAD)] {
             let _ = DwmSetWindowAttribute(win, attr, (&col as *const u32).cast(), 4);
         }
-        for (id, text) in [(COPY, "Свернуть в трей"), (REVEAL, "Показать код")]
-        {
+        for (id, text) in [
+            (REVEAL, button_name(REVEAL, Reveal::Hidden)),
+            (COPY, button_name(COPY, Reveal::Hidden)),
+        ] {
             let btn = CreateWindowExW(
                 0,
                 wide("BUTTON").as_ptr(),
@@ -1029,6 +1493,25 @@ fn run_mode(
                 return Err(last("SetWindowSubclass(button)"));
             }
         }
+        let summary = CreateWindowExW(
+            0,
+            wide("STATIC").as_ptr(),
+            wide("Показания ПК").as_ptr(),
+            WS_CHILD | WS_VISIBLE | 0x000D,
+            0,
+            0,
+            1,
+            1,
+            win,
+            SUMMARY as usize as HMENU,
+            instance,
+            null(),
+        );
+        if summary.is_null() {
+            return Err(last("CreateWindowExW(summary)"));
+        }
+        update_accessible(win, &state.live.value.get());
+        refresh_invite(win, &state);
         state.dpi.set(0);
         layout(win, &state);
         if !state.tray.ensure(win) {
@@ -1047,6 +1530,8 @@ fn run_mode(
             }
             SendMessageW(win, WM_CLOSE, 0, 0);
             if IsWindowVisible(win) != 0
+                || state.mode.get() != Reveal::Hidden
+                || state.invite.borrow().code.is_some()
                 || state.stop.load(Ordering::Acquire)
                 || !state.tray.installed()
             {
@@ -1059,8 +1544,8 @@ fn run_mode(
                 0,
                 (1u32 << 16 | WM_LBUTTONUP) as isize,
             );
-            if IsWindowVisible(win) == 0 {
-                return Err("Левый щелчок не вернул окно.".into());
+            if IsWindowVisible(win) == 0 || state.render_mode() != Reveal::Hidden {
+                return Err("Левый щелчок не вернул безопасное окно.".into());
             }
             SendMessageW(win, WM_SYSCOMMAND, SC_MINIMIZE as usize, 0);
             if IsWindowVisible(win) != 0 || state.stop.load(Ordering::Acquire) {
@@ -1091,6 +1576,9 @@ fn run_mode(
             show_panel(win, &state);
             UpdateWindow(win);
         }
+        if let Some(net) = &state.network {
+            net.ui_ready();
+        }
         let mut msg: MSG = zeroed();
         loop {
             let result = GetMessageW(&mut msg, null_mut(), 0, 0);
@@ -1108,11 +1596,22 @@ fn run_mode(
     }
     Ok(())
 }
+// Used by the external synthetic Windows QA harness, not the production listener.
+#[allow(dead_code)]
 pub fn run(pairing: &str, address: &str, stopped: Arc<AtomicBool>) -> Result<(), String> {
-    run_mode(pairing, address, stopped, false, false)
+    run_mode(pairing, address, stopped, false, false, None)
 }
+// Used by the external synthetic Windows QA harness, not the production listener.
+#[allow(dead_code)]
 pub fn run_hidden(pairing: &str, address: &str, stopped: Arc<AtomicBool>) -> Result<(), String> {
-    run_mode(pairing, address, stopped, false, true)
+    run_mode(pairing, address, stopped, false, true, None)
+}
+pub fn run_network(
+    net: Arc<crate::server::NetworkView>,
+    hidden: bool,
+    stop: Arc<AtomicBool>,
+) -> Result<(), String> {
+    run_mode("", "", stop, false, hidden, Some(net))
 }
 pub fn self_test() -> Result<(), String> {
     let stop = Arc::new(AtomicBool::new(false));
@@ -1123,6 +1622,7 @@ pub fn self_test() -> Result<(), String> {
         stop,
         true,
         false,
+        None,
     )
 }
 
@@ -1132,8 +1632,13 @@ pub fn preview(path: &std::path::Path) -> Result<(), String> {
     use std::io::Write;
     const W: i32 = 960;
     const H: i32 = 548;
-    let code = QrCode::with_error_correction_level(DEMO_URI.as_bytes(), EcLevel::M)
-        .map_err(|e| e.to_string())?;
+    if !path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("bmp"))
+    {
+        return Err("Предпросмотр сохраняется только как файл .bmp".into());
+    }
     let state = State {
         live: Live::new(true),
         hot: Cell::new(null_mut()),
@@ -1143,12 +1648,13 @@ pub fn preview(path: &std::path::Path) -> Result<(), String> {
             Ok("focus") => SF_FOCUS,
             _ => 0,
         },
-        code,
-        pairing: DEMO_URI.into(),
-        address: "192.0.2.1:4141".into(),
+        invite: RefCell::new(Invite::new(DEMO_URI, "192.0.2.1:4141", "Демо")?),
+        network: None,
+        revision: Cell::new(None),
+        until: Cell::new(None),
         stop: Arc::new(AtomicBool::new(false)),
         smoke: true,
-        show: Cell::new(false),
+        mode: Cell::new(Reveal::Hidden),
         copied: Cell::new(None),
         tray: pair_tray::Tray::new(),
         notice: Cell::new("ДЕМО"),
@@ -1176,7 +1682,7 @@ pub fn preview(path: &std::path::Path) -> Result<(), String> {
             return Err(last("CreateDIBSection"));
         }
         let prev = SelectObject(dc, bmp);
-        panel(dc, W, H, 96, &state, true);
+        panel(dc, W, H, 96, &state, true, false);
         GdiFlush();
         let pixels = std::slice::from_raw_parts(data.cast::<u8>(), (W * H * 4) as usize).to_vec();
         SelectObject(dc, prev);

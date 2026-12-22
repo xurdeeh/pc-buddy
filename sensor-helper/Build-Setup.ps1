@@ -15,7 +15,7 @@ foreach($line in [IO.File]::ReadAllLines((Join-Path $root 'vendor\amd-v0.9.6.tsv
 }
 if($amdEntries.Length -ne 9 -or !$seen.ContainsKey('LibreHardwareMonitorLib.dll')){throw 'Wrong LHM dependency closure'}
 $amdEntries+="'PCBuddyAmdReader.exe'=@($($amd.Length),'$(Pin $amd.FullName)')"
-$source=[IO.File]::ReadAllText((Join-Path $root 'setup\Administrative.ps1.in')).Replace('@@READER_SHA@@',(Pin $reader.FullName)).Replace('@@READER_LEN@@',$reader.Length.ToString([Globalization.CultureInfo]::InvariantCulture)).Replace('@@AMD_PINS@@',($amdEntries -join ';'))
+$source=[IO.File]::ReadAllText((Join-Path $root 'setup\Administrative.ps1.in')).Replace('# @@TRANSACTION@@',[IO.File]::ReadAllText((Join-Path $root 'setup\Transaction.ps1.in'))).Replace('@@READER_SHA@@',(Pin $reader.FullName)).Replace('@@READER_LEN@@',$reader.Length.ToString([Globalization.CultureInfo]::InvariantCulture)).Replace('@@AMD_PINS@@',($amdEntries -join ';'))
 if($source.Contains('@@')){throw 'Unexpanded template'}
 $errors=$null;$tokens=$null;$null=[Management.Automation.Language.Parser]::ParseInput($source,[ref]$tokens,[ref]$errors)
 if($errors.Count){throw ($errors | Out-String)}
@@ -24,7 +24,7 @@ $out=Join-Path $dist 'PC-Buddy-Sensor-Setup.exe'
 $nt=[IO.Directory]::GetParent([Environment]::GetFolderPath([Environment+SpecialFolder]::System)).FullName
 $csc=[IO.Path]::Combine($nt,'Microsoft.NET\Framework64\v4.0.30319\csc.exe')
 if(![IO.File]::Exists($csc)){throw '.NET Framework 4.x x64 C# compiler not found'}
-& $csc /nologo /target:winexe /platform:x64 /optimize+ /utf8output /codepage:65001 /reference:System.Windows.Forms.dll /reference:System.IO.Compression.dll "/win32manifest:$(Join-Path $root 'setup\asInvoker.manifest')" "/resource:$admin,Admin" "/resource:$($reader.FullName),Reader" "/resource:$($amd.FullName),AmdReader" "/out:$out" (Join-Path $root 'setup\Bootstrap.cs')
+& $csc /nologo /target:winexe /platform:x64 /optimize+ /utf8output /codepage:65001 /reference:System.ServiceProcess.dll /reference:System.Windows.Forms.dll /reference:System.IO.Compression.dll "/win32manifest:$(Join-Path $root 'setup\asInvoker.manifest')" "/resource:$admin,Admin" "/resource:$($reader.FullName),Reader" "/resource:$($amd.FullName),AmdReader" "/out:$out" (Join-Path $root 'setup\Bootstrap.cs')
 if($LASTEXITCODE -ne 0){throw 'Sensor bootstrap compilation failed'}
 & (Join-Path $root 'Test-ReleasePrivacy.ps1')
 Get-FileHash -LiteralPath $out -Algorithm SHA256

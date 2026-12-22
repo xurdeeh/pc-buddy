@@ -43,13 +43,75 @@ function Bytes([string]$p,[int]$len,[string]$h){
   if((Hash $b) -ne $h){throw 'hash'};return ,$b
  }finally{$f.Dispose()}
 }
-function Put([string]$p,[byte[]]$b,[string]$h){
- if((Hash $b) -ne $h){throw 'input'}
- if([IO.File]::Exists($p)){Secure $p;$null=Bytes $p $b.Length $h;return}
+# Owner/version records are created only after verifying a pre-existing payload. They never
+# authorize deleting unknown bytes. A damaged tracked file is preserved under State.
+$prior=@{'PCBuddySensor.exe'=@(362496,'F4C6572C50D50D5297801EECB96D59B07DF73C8279CBA18A4866736A93296C36');'PCBuddyAmdReader.exe'=@(6144,'ED10CD66489B717210526A6D5915EFB7C644389C0419C28E3729502A88AD3E4E')}
+function NewFile([string]$p,[byte[]]$b){
  $fs=[Security.AccessControl.FileSecurity]::new();$fs.SetSecurityDescriptorSddlForm($fileSddl)
  $f=[IO.FileStream]::new($p,[IO.FileMode]::CreateNew,[Security.AccessControl.FileSystemRights]::FullControl,[IO.FileShare]::None,4096,[IO.FileOptions]::None,$fs)
  try{$f.Write($b,0,$b.Length);$f.Flush($true)}finally{$f.Dispose()}
+}
+function Pinned($p,$n,$h){try{$null=Bytes $p $n $h;return $true}catch{return $false}}
+function Record($k){return ,[Text.Encoding]::ASCII.GetBytes("PC Buddy Sensor|owner:1|release:1.2.3|$k")}
+function Recorded($k){
+ $m=[IO.Path]::Combine($state,'owner-'+$k);if(![IO.File]::Exists($m)){return $false}
+ Secure $m;$b=Record $k;$null=Bytes $m $b.Length (Hash $b);return $true
+}
+function FileState($p,$n,$h){
+ $k=[IO.Path]::GetFileName($p);$tracked=Recorded $k
+ if(![IO.File]::Exists($p)){if([IO.Directory]::Exists($p)){throw 'destination directory'};return 'missing'}
+ Secure $p
+ if(Pinned $p $n $h){return 'current'}
+ if($prior.ContainsKey($k) -and (Pinned $p $prior[$k][0] $prior[$k][1])){return 'prior'}
+ if($tracked -and ![IO.File]::Exists([IO.Path]::Combine($state,'preserved-'+$k+'.bin'))){return 'damaged'}
+ throw 'unowned, or previous recovery copy retained'
+}
+function Atomic([string]$p,[byte[]]$b,[string]$h,[string]$status,[string]$backup){
+ # A crash can leave only this private scratch file, never a partial live EXE.
+ $tmp=[IO.Path]::Combine($state,'pending.part')
+ if([IO.File]::Exists($tmp)){Secure $tmp;[IO.File]::Delete($tmp)}
+ NewFile $tmp $b;Secure $tmp;$null=Bytes $tmp $b.Length $h
+ if($status -eq 'missing'){[IO.File]::Move($tmp,$p)}
+ else{
+  if($backup){[IO.File]::Replace($tmp,$p,$backup,$false)}
+  else{[IO.File]::Replace($tmp,$p,[Management.Automation.Language.NullString]::Value,$false)}
+ }
  Secure $p;$null=Bytes $p $b.Length $h
+}
+function Put([string]$p,[byte[]]$b,[string]$h){
+ if((Hash $b) -ne $h){throw 'input'}
+ $k=[IO.Path]::GetFileName($p);$status=FileState $p $b.Length $h
+ if(!(Recorded $k)){$m=[IO.Path]::Combine($state,'owner-'+$k);$rec=Record $k;Atomic $m $rec (Hash $rec) 'missing' ''}
+ if($status -ne 'current'){
+  $backup=if($status -eq 'damaged'){[IO.Path]::Combine($state,'preserved-'+$k+'.bin')}else{''}
+  Atomic $p $b $h $status $backup
+ }
+}
+# @@TRANSACTION@@
+function LockState{
+ $script:state=[IO.Path]::Combine($dir,'State');MakeDir $state
+ $script:magic=[IO.Path]::Combine($state,'pcbuddy-state-v1.marker')
+ if(![IO.File]::Exists($magic)){
+  if([IO.Directory]::GetFileSystemEntries($state).Length -ne 0){throw 'foreign state directory'}
+  NewFile $magic ([byte[]]@())
+ }
+ Secure $magic;if([IO.FileInfo]::new($magic).Length -ne 0){throw 'foreign marker'}
+ $l=[IO.Path]::Combine($state,'setup.lock')
+ # An empty file exclusively opened in our already-protected directory serializes setup.
+ if(![IO.File]::Exists($l)){try{NewFile $l ([byte[]]@())}catch [IO.IOException]{if(![IO.File]::Exists($l)){throw}}}
+ Secure $l;$script:guard=[IO.File]::Open($l,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+ if($guard.Length -ne 0){throw 'unknown lock'}
+ if(VendorRunning){exit 11}
+}
+function StopOwn($t){
+ if($t -and $t.State -in @(2,4)){
+  $t.Stop(0);for($i=0;$i -lt 50;$i++){if(($root.GetTask($name)).State -notin @(2,4)){return};[Threading.Thread]::Sleep(100)}
+  throw 'verified task did not stop'
+ }
+}
+function OtherOwners(){
+ foreach($other in $root.GetTasks(1)){if($other.Name -ne $name -and $other.Name.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)){return $true}}
+ return $false
 }
 function Lookup($folder,[string]$name){
  try{return $folder.GetTask($name)}catch{
@@ -58,11 +120,11 @@ function Lookup($folder,[string]$name){
  }
 }
 function ToSid([string]$v){if($v -match '^S-1-[0-9-]+$'){return $v};return [Security.Principal.NTAccount]::new($v).Translate([Security.Principal.SecurityIdentifier]).Value}
-function TaskMatches($t,[string]$exe,[string]$dir,[string]$sid){
+function TaskMatches($t,[string]$exe,[string]$dir,[string]$sid,[bool]$shapeOnly=$false){
  $d=$t.Definition
  if($d.Actions.Count -ne 1 -or $d.Triggers.Count -ne 1 -or $d.Principal.LogonType -ne 3 -or $d.Principal.RunLevel -ne 1){return $false}
  $a=$d.Actions.Item(1);$tr=$d.Triggers.Item(1)
- return ($a.Type -eq 0 -and $a.Path -eq $exe -and $a.WorkingDirectory -eq $dir -and [string]::IsNullOrWhiteSpace($a.Arguments) -and (ToSid $d.Principal.UserId) -eq $sid -and $tr.Type -eq 9 -and (ToSid $tr.UserId) -eq $sid)
+ return ($a.Type -eq 0 -and $a.Path -eq $exe -and $a.WorkingDirectory -eq $dir -and [string]::IsNullOrWhiteSpace($a.Arguments) -and (ToSid $d.Principal.UserId) -eq $sid -and ($shapeOnly -or ($tr.Enabled -and $d.Settings.Enabled)) -and $tr.Type -eq 9 -and (ToSid $tr.UserId) -eq $sid)
 }
 function SecureTask($t){
  $r=[Security.AccessControl.RawSecurityDescriptor]::new($t.GetSecurityDescriptor(7))
@@ -71,7 +133,7 @@ function SecureTask($t){
   if($trusted -notcontains $a.SecurityIdentifier.Value -and (([long]$a.AccessMask -band 0x500d0136) -ne 0)){throw 'task writable'}
  }
 }
-function Fresh([string]$name){
+function Fresh([string]$name,[long]$notBefore=0){
  # Never create a mapping; check ownership, a complete PCT1 sample and bounded age/temperature.
  $map=$null;$v=$null
  try{
@@ -84,12 +146,31 @@ function Fresh([string]$name){
   $temp=$v.ReadInt32(12);$at=$v.ReadInt64(16);$tail=$v.ReadUInt32(28)
   [Threading.Thread]::MemoryBarrier();$end=$v.ReadUInt32(8)
   $age=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()-$at
-  return ($valid -and $n -eq $tail -and $n -eq $end -and $age -ge -2 -and $age -le 8 -and $temp -ge -30000 -and $temp -le 125000)
+  return ($valid -and $at -ge $notBefore -and $n -eq $tail -and $n -eq $end -and $age -ge -2 -and $age -le 8 -and $temp -ge -30000 -and $temp -le 125000)
  }catch{return $false}finally{if($v){$v.Dispose()};if($map){$map.Dispose()}}
+}
+function VendorRunning{
+ $status=[IO.Path]::Combine($state,'vendor-process')
+ if(![IO.File]::Exists($status)){return $false}
+ Secure $status;if([IO.FileInfo]::new($status).Length -gt 64){throw 'unexpected vendor state'}
+ $v=[IO.File]::ReadAllText($status);if($v -notmatch '^(\d{1,10})[|](\d{1,19})$'){throw 'unexpected vendor record'}
+ $pidValue=[int]$matches[1];$ticks=[long]$matches[2]
+ $pr=$null;try{$pr=[Diagnostics.Process]::GetProcessById($pidValue);if($pr.StartTime.ToUniversalTime().Ticks -eq $ticks){return $true}}catch [ArgumentException]{}finally{if($pr){$pr.Dispose()}}
+ [IO.File]::Delete($status);return $false
+}
+function WaitVendor($pr,$ms){return $pr.WaitForExit($ms)}
+function ServiceState {
+ $reg=[Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Services\PawnIO',$false)
+ if(!$reg){return 1}
+ try{if($reg.GetValue('Type') -ne 1 -or $reg.GetValue('Start') -eq 4){return 10}}finally{$reg.Dispose()}
+ [void][Reflection.Assembly]::Load('System.ServiceProcess, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a')
+ $ctl=[System.ServiceProcess.ServiceController]::new('PawnIO')
+ try{if($ctl.get_Status() -eq [System.ServiceProcess.ServiceControllerStatus]::Running){return 0};return 13}finally{$ctl.Dispose()}
 }
 function EnsureVendor(){
  $vendorDir=[IO.Path]::Combine($pf,'PawnIO');$dll=[IO.Path]::Combine($vendorDir,'PawnIOLib.dll')
  if(![IO.Directory]::Exists($vendorDir)){
+  if((ServiceState) -ne 1){exit 10}
   $vendorBytes=Bytes ([IO.Path]::Combine($stage,'PawnIO_setup.exe')) 3410960 $driverHash
   $vendor=[IO.Path]::Combine($dir,'PawnIO_setup.exe')
   Put $vendor $vendorBytes $driverHash
@@ -103,13 +184,17 @@ function EnsureVendor(){
     $si.EnvironmentVariables.Clear()
     $sys=[Environment]::GetFolderPath([Environment+SpecialFolder]::System);$win=[IO.Directory]::GetParent($sys).FullName
     foreach($kv in @{'SystemRoot'=$win;'windir'=$win;'SystemDrive'=[IO.Path]::GetPathRoot($win).TrimEnd('\');'PATH'=$sys;'TEMP'=$temp;'TMP'=$temp;'ProgramFiles'=$pf;'ProgramData'=[Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)}.GetEnumerator()){$si.EnvironmentVariables[$kv.Key]=$kv.Value}
-    $pr=[Diagnostics.Process]::Start($si);try{$pr.WaitForExit();$rc=$pr.ExitCode}finally{$pr.Dispose()}
+    $pr=[Diagnostics.Process]::Start($si);try{
+     $status=[IO.Path]::Combine($state,'vendor-process')
+     if(!$pr.HasExited){$vb=[Text.Encoding]::ASCII.GetBytes("$($pr.Id)|$($pr.StartTime.ToUniversalTime().Ticks)");Atomic $status $vb (Hash $vb) 'missing' ''}
+     if(!(WaitVendor $pr 300000)){$script:vendorBusy=$true;exit 11};$rc=$pr.ExitCode;if([IO.File]::Exists($status)){[IO.File]::Delete($status)}}finally{$pr.Dispose()}
     if($rc -eq 3010){$script:reboot=$true}elseif($rc -ne 0){throw 'vendor install failed'}
-   }finally{if([IO.Directory]::Exists($temp) -and [IO.Directory]::GetFileSystemEntries($temp).Length -eq 0){[IO.Directory]::Delete($temp,$false)}}
-  }finally{[IO.File]::Delete($vendor)}
+   }finally{if(!$script:vendorBusy -and [IO.Directory]::Exists($temp) -and [IO.Directory]::GetFileSystemEntries($temp).Length -eq 0){[IO.Directory]::Delete($temp,$false)}}
+  }finally{if(!$script:vendorBusy){[IO.File]::Delete($vendor)}}
  }
  if($script:reboot -and ![IO.File]::Exists($dll)){return}
- Secure $vendorDir;Secure $dll;$null=Bytes $dll 39248 $libHash
+ Secure $vendorDir;if(![IO.File]::Exists($dll)){exit 10};Secure $dll;if(!(Pinned $dll 39248 $libHash)){exit 10}
+ if(!$script:reboot){$vs=ServiceState;if($vs -eq 13){exit 13};if($vs -ne 0){exit 10}}
 }
 try{
  if(![Environment]::Is64BitProcess -or $mode -notin @('install','remove')){exit 3}
@@ -121,22 +206,36 @@ try{
  $svc=[Activator]::CreateInstance([type]::GetTypeFromCLSID([guid]'0F87369F-A4E5-4CFC-BD3E-73E6154572DD'));$svc.Connect()
  $root=$svc.GetFolder('\');$prefix='PCBuddy.CpuSensor.';$name=$prefix+$sid
  $t=Lookup $root $name;$old=Lookup $root ('PCBuddy.IntelPackageSensor.'+$sid)
- if($t){SecureTask $t;if(!(TaskMatches $t $exe $dir $sid)){exit 4}}
+ if($t){SecureTask $t;if(!(TaskMatches $t $exe $dir $sid $true)){exit 4}}
  if($mode -eq 'remove'){
-  if($t){if($t.State -eq 4){$t.Stop(0);[Threading.Thread]::Sleep(700)};$root.DeleteTask($name,0)}
+  $plan=@()
   if([IO.Directory]::Exists($dir)){
-   Secure $dir;$shared=$false
-   foreach($other in $root.GetTasks(1)){if($other.Name.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase)){$shared=$true;break}}
-   if(!$shared){
-    $owned=@{'PCBuddySensor.exe'=@($readerSize,$readerHash)}
-    $amddir=[IO.Path]::Combine($dir,'AMD')
-    if([IO.Directory]::Exists($amddir)){
-     Secure $amddir;foreach($k in $amdPins.Keys){$f=[IO.Path]::Combine($amddir,$k);if([IO.File]::Exists($f)){Secure $f;$null=Bytes $f $amdPins[$k][0] $amdPins[$k][1];[IO.File]::Delete($f)}}
-     if([IO.Directory]::GetFileSystemEntries($amddir).Length -eq 0){[IO.Directory]::Delete($amddir,$false)}
-    }
-    foreach($k in $owned.Keys){$file=[IO.Path]::Combine($dir,$k);if([IO.File]::Exists($file)){Secure $file;$null=Bytes $file $owned[$k][0] $owned[$k][1];[IO.File]::Delete($file)}}
-    if([IO.Directory]::GetFileSystemEntries($dir).Length -eq 0){[IO.Directory]::Delete($dir,$false)}
+   Secure $dir;LockState;TxInit;if([IO.File]::Exists($log) -and (OtherOwners)){exit 12};TxRecover;$t=TxTask
+  }
+  if($guard -and !(OtherOwners)){
+   $removeFiles=$true
+   $amddir=[IO.Path]::Combine($dir,'AMD')
+   if([IO.Directory]::Exists($amddir)){Secure $amddir}
+   $all=@{'PCBuddySensor.exe'=@($readerSize,$readerHash);'PawnIO_setup.exe'=@(3410960,$driverHash)}+$amdPins
+   foreach($k in $all.Keys){
+    $base=if($amdPins.ContainsKey($k)){$amddir}else{$dir};$p=[IO.Path]::Combine($base,$k);$pin=$all[$k]
+    $kind=FileState $p $pin[0] $pin[1];$plan+=,@($k,$p,$kind)
    }
+  }
+  # Complete preflight before modifying the task or ANY payload.
+  if($t){StopOwn $t;$root.DeleteTask($name,0)}
+  if($removeFiles){
+   foreach($row in $plan){$k,$p,$kind=$row
+    if($kind -eq 'damaged'){[IO.File]::Move($p,[IO.Path]::Combine($state,'preserved-'+$k+'.bin'))}
+    elseif($kind -in @('prior','current')){[IO.File]::Delete($p)}
+    if(Recorded $k){[IO.File]::Delete([IO.Path]::Combine($state,'owner-'+$k))}
+   }
+   if([IO.Directory]::Exists($amddir) -and [IO.Directory]::GetFileSystemEntries($amddir).Length -eq 0){[IO.Directory]::Delete($amddir)}
+   $tmp=[IO.Path]::Combine($state,'pending.part');if([IO.File]::Exists($tmp)){Secure $tmp;[IO.File]::Delete($tmp)}
+   TxClean;[IO.Directory]::Delete($tx)
+   $guard.Dispose();$guard=$null;[IO.File]::Delete([IO.Path]::Combine($state,'setup.lock'))
+   if([IO.Directory]::GetFileSystemEntries($state).Length -eq 1 -and [IO.File]::Exists($magic)){[IO.File]::Delete($magic);[IO.Directory]::Delete($state)}
+   if([IO.Directory]::GetFileSystemEntries($dir).Length -eq 0){[IO.Directory]::Delete($dir)}
   }
   if($old){exit 8};exit 0
  }
@@ -148,14 +247,19 @@ try{
  $stageRoot=[IO.Path]::Combine([Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData),'PCBuddySensorStaging')
  if([IO.Path]::GetDirectoryName($stage) -ne $stageRoot -or [IO.Path]::GetFileName($stage) -notmatch '^[a-f0-9]{32}$'){exit 4}
  $reader=Bytes ([IO.Path]::Combine($stage,'PCBuddySensor.exe')) $readerSize $readerHash
- MakeDir $dir
+ MakeDir $dir;LockState;TxInit;if([IO.File]::Exists($log) -and (OtherOwners)){exit 12};TxRecover;$t=TxTask
  # A controlled directory must not already contain unrelated assemblies/configuration or child reparse points.
- $allowed=@('PCBuddySensor.exe','PawnIO_setup.exe','SetupTemp','AMD')
+ $allowed=@('PCBuddySensor.exe','PawnIO_setup.exe','SetupTemp','AMD','State')
  foreach($entry in [IO.Directory]::GetFileSystemEntries($dir)){if($allowed -notcontains [IO.Path]::GetFileName($entry)){exit 4};Secure $entry}
- Put $exe $reader $readerHash
+ $change=(FileState $exe $readerSize $readerHash) -ne 'current'
  if($amd){
   if(!$amdPins.ContainsKey('PCBuddyAmdReader.exe')){exit 3};$amddir=[IO.Path]::Combine($dir,'AMD');MakeDir $amddir
   foreach($ent in [IO.Directory]::GetFileSystemEntries($amddir)){if(!$amdPins.ContainsKey([IO.Path]::GetFileName($ent))){exit 4};Secure $ent}
+  foreach($k in $amdPins.Keys){$pn=$amdPins[$k];if((FileState ([IO.Path]::Combine($amddir,$k)) $pn[0] $pn[1]) -ne 'current'){$change=$true}}
+ }
+ if($change -and (OtherOwners)){exit 12}
+ $payload=@{'PCBuddySensor.exe'=$reader}
+ if($amd){
   $zip=Bytes ([IO.Path]::Combine($stage,'LibreHardwareMonitor.zip')) 6632626 $lhmHash
   [void][Reflection.Assembly]::Load('System.IO.Compression, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089')
   $ms=[IO.MemoryStream]::new($zip);$ar=[IO.Compression.ZipArchive]::new($ms,[IO.Compression.ZipArchiveMode]::Read)
@@ -165,11 +269,21 @@ try{
    else{$z=$ar.GetEntry($k);if($null -eq $z -or $z.Length -ne $pn[0]){throw 'zip entry'};$stream=$z.Open()
     try{$data=[byte[]]::new($pn[0]);$rd=0;while($rd -lt $data.Length){$n=$stream.Read($data,$rd,$data.Length-$rd);if($n -le 0){throw 'short zip entry'};$rd+=$n}}finally{$stream.Dispose()}
    }
-   Put ([IO.Path]::Combine($amddir,$k)) $data $pn[1]
+   if((Hash $data) -ne $pn[1]){throw 'bad source'};$payload[$k]=$data
   }}finally{$ar.Dispose();$ms.Dispose()}
  }
  $script:reboot=$false;EnsureVendor
+ $keys=[Collections.Generic.List[string]]::new();foreach($k in $payload.Keys){if($k -ne 'PCBuddySensor.exe'){$keys.Add($k)}};$keys.Sort([StringComparer]::Ordinal);$keys.Add('PCBuddySensor.exe')
+ # The elevated context disables module autoload: use .NET sorting, not command discovery.
+ if($change){TxApply $keys $t}
+ else{foreach($k in $keys){Put (TxPath $k) $payload[$k] $pins[$k][1]}}
+ $taskBefore=("1|$sid|$(TxInfo $t)").Split('|')
  $created=$false
+ $repair=$t -and (!(TaskMatches $t $exe $dir $sid) -or !$t.Enabled)
+ if($repair){
+  $d=$t.Definition;$d.Settings.Enabled=$true;$d.Triggers.Item(1).Enabled=$true
+  $t=$root.RegisterTaskDefinition($name,$d,20,$sid,$null,3,$t.GetSecurityDescriptor(7))
+ }
  if(!$t){
   $d=$svc.NewTask(0);$d.RegistrationInfo.Author='PC Buddy';$d.RegistrationInfo.Description='Optional local CPU temperature reader. No network connection.'
   $d.Principal.UserId=$sid;$d.Principal.LogonType=3;$d.Principal.RunLevel=1
@@ -182,12 +296,15 @@ try{
  }
  try{
   SecureTask $t;if(!(TaskMatches $t $exe $dir $sid) -or !$t.Enabled){throw 'task verification'}
-  if($script:reboot){exit 3010}
-  if($t.State -ne 4){$null=$t.Run($null)}
+  if($script:reboot){TxCommit;exit 3010}
   $channel=if($amd){'Local\PCBuddy-AmdPackage-v1'}else{'Local\PocketPCRemote-IntelPackage-v1'}
-  for($i=0;$i -lt 24;$i++){[Threading.Thread]::Sleep(500);$current=$root.GetTask($name);if($current.State -eq 4 -and (Fresh $channel)){exit 0}}
-  if($created){if($root.GetTask($name).State -eq 4){$t.Stop(0)};$root.DeleteTask($name,0)}
-  exit 9
- }catch{if($created){$root.DeleteTask($name,0)};throw}
+  $result=TxFinishLaunch $t $channel $taskBefore ($created -or $repair)
+  exit $result
+ }catch{
+  # Recover an update from its durable journal. For unchanged payloads only restore
+  # this account's verified task if this invocation actually created/repaired it.
+  if(![IO.File]::Exists($log) -and ($created -or $repair)){TxServiceTask (TxTask) $taskBefore $true}
+  throw
+ }
  exit 0
-}catch{exit 4}
+}catch{if($guard -and $log -and [IO.File]::Exists($log)){try{TxRecover}catch{}};exit 4}finally{if($guard){$guard.Dispose()}}

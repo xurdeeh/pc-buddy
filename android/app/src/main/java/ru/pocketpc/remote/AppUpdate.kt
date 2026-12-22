@@ -26,12 +26,38 @@ data class UpdateInfo(val version:String,val code:Long,val sha:String,val size:L
             return UpdateInfo(v,c,h,s)
         }
     }
+    fun json()=JSONObject().put("version",version).put("version_code",code).put("size",size).put("sha256",sha)
     fun copyAndVerify(input:InputStream,out:OutputStream){
         val hash=MessageDigest.getInstance("SHA-256");val buf=ByteArray(32768);var count=0L
         while(true){if(Thread.currentThread().isInterrupted)throw InterruptedIOException();val n=input.read(buf);if(n<0)break;if(n==0)continue;count+=n;require(count<=size && count<=MAX_APK)
             hash.update(buf,0,n);out.write(buf,0,n)}
         val expected=ByteArray(32){sha.substring(it*2,it*2+2).toInt(16).toByte()}
         require(count==size && MessageDigest.isEqual(expected,hash.digest())){"Размер или контрольная сумма не совпадают"}
+    }
+}
+// Nullable results are authoritative only for the channel that reported them.
+internal class UpdateOffers {
+    private var lan:UpdateInfo?=null
+    private var public:UpdateInfo?=null
+    fun set(source:AppUpdate.Source,offer:UpdateInfo?){if(source==AppUpdate.Source.LAN)lan=offer else public=offer}
+    val selected get()=if(lan!=null && (public==null || lan!!.code>=public!!.code))AppUpdate.Source.LAN to lan!! else public?.let{AppUpdate.Source.PUBLIC to it}
+    val best get()=selected?.second
+}
+// The JobService and Activity run in the same application process. Keep the final in-memory
+// authority check and explicit user handoff ordered with offer changes, not with network/disk IO.
+internal object OfferStore {
+    val gate=Any()
+    data class Snapshot(val pub:UpdateInfo?,val lan:UpdateInfo?,val unchanged:()->Boolean) {
+        val selected=UpdateOffers().apply{set(AppUpdate.Source.PUBLIC,pub);set(AppUpdate.Source.LAN,lan)}.selected
+    }
+    fun read(c:Context,pin:String?,publicEnabled:Boolean):Snapshot {
+        val pub=c.getSharedPreferences("global_releases_v1",Context.MODE_PRIVATE)
+        val loc=c.getSharedPreferences("update_checks",Context.MODE_PRIVATE)
+        val key=pin?.let{"offer_"+it}
+        fun raws()= (if(publicEnabled)pub.getString("pending",null) else null) to key?.let{loc.getString(it,null)}
+        val values=synchronized(gate){raws()};val current=AppUpdate.currentCode(c)
+        fun candidate(raw:String?)=raw?.let{runCatching{UpdateInfo.parse(JSONObject(it))}.getOrNull()}?.takeIf{it.code>current && AppUpdate.ready(c,it).isFile}
+        return Snapshot(candidate(values.first),candidate(values.second)){raws()==values}
     }
 }
 internal object AppUpdate {
@@ -47,21 +73,40 @@ internal object AppUpdate {
         val old=installed.signingInfo?.apkContentsSigners?.toSet().orEmpty();val next=candidate.signingInfo?.apkContentsSigners?.toSet().orEmpty()
         require(old.isNotEmpty() && old==next){"APK подписан другим издателем"}
     }
-    fun acquire(c:Context,api:RemoteApi,info:UpdateInfo):File=acquire(c,info){dest->api.downloadUpdate(info,dest)}
-    @Synchronized fun acquire(c:Context,info:UpdateInfo,download:(File)->Unit):File{
+    enum class Source { LAN, PUBLIC }
+    private val cacheName=Regex("[0-9a-f]{64}\\.apk")
+    private val sink=object:OutputStream(){override fun write(b:Int){};override fun write(b:ByteArray,off:Int,len:Int){}}
+    private fun verified(c:Context,f:File,info:UpdateInfo){
+        require(f.length()==info.size)
+        f.inputStream().use{ info.copyAndVerify(it,sink) };validate(c,f,info)
+    }
+    fun acquire(c:Context,api:RemoteApi,info:UpdateInfo):File=acquire(c,info,Source.LAN){dest->api.downloadUpdate(info,dest)}
+    @Synchronized fun acquire(c:Context,info:UpdateInfo,source:Source,download:(File)->Unit):File{
         val folder=dir(c);require(folder.isDirectory||folder.mkdirs())
         val final=ready(c,info)
-        if(final.isFile && final.length()==info.size){
-            try{final.inputStream().use{ info.copyAndVerify(it,object:OutputStream(){override fun write(b:Int){};override fun write(b:ByteArray,off:Int,len:Int){}}) };validate(c,final,info);return final}
-            catch(_:Exception){final.delete()}
+        val valid=final.isFile && runCatching{verified(c,final,info)}.isSuccess
+        if(!valid)stage(folder,final,{download(it)},{verified(c,it,info)})
+        // Only claim the artifact after verification and same-directory atomic publication.
+        val refs=c.getSharedPreferences("verified_update_slots_v1",Context.MODE_PRIVATE)
+        val keep=Source.values().filter{it!=source}.mapNotNull{refs.getString(it.name,null)}.toMutableSet()
+        keep+=final.name
+        if(refs.edit().putString(source.name,final.name).commit()){
+            // Retain one prior file as well (an installer may still hold a read grant).
+            folder.listFiles()?.filter{cacheName.matches(it.name) && it.name !in keep}
+                ?.sortedByDescending{it.lastModified()}?.drop(1)?.forEach{it.delete()}
+            folder.listFiles()?.filter{it.name.startsWith("update-") && it.name.endsWith(".part")}?.forEach{it.delete()}
         }
-        // Keep only our own cached, content-addressed update artifacts.
-        folder.listFiles()?.filter{it!=final && (it.name.matches(Regex("[0-9a-f]{64}\\.apk"))||it.name.endsWith(".part"))}?.forEach{it.delete()}
+        return final
+    }
+    internal fun stage(folder:File,final:File,download:(File)->Unit,verify:(File)->Unit){
         val tmp=File.createTempFile("update-",".part",folder)
-        try{download(tmp);validate(c,tmp,info);require(tmp.renameTo(final));return final}finally{tmp.delete()}
+        try{
+            download(tmp);verify(tmp)
+            java.nio.file.Files.move(tmp.toPath(),final.toPath(),java.nio.file.StandardCopyOption.ATOMIC_MOVE,java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        }finally{tmp.delete()}
     }
     fun installer(c:Context,info:UpdateInfo):Intent {
-        val file=ready(c,info);require(file.isFile && file.length()==info.size);validate(c,file,info)
+        val file=ready(c,info);require(file.isFile);verified(c,file,info)
         val uri=Uri.Builder().scheme("content").authority(c.packageName+".updates").appendPath(file.name).build()
         return Intent(Intent.ACTION_VIEW).setDataAndType(uri,"application/vnd.android.package-archive").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     }

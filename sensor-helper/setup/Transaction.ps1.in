@@ -1,0 +1,138 @@
+# Loaded only as part of the compiled, pinned admin bootstrap. No dynamic target paths in journal.
+function TxInit {
+ $script:tx=[IO.Path]::Combine($state,'transaction-v1')
+ $script:log=[IO.Path]::Combine($tx,'intent')
+ $script:pins=@{'PCBuddySensor.exe'=@($readerSize,$readerHash)}+$amdPins
+ $script:amddir=[IO.Path]::Combine($dir,'AMD')
+ if([IO.Directory]::Exists($amddir)){Secure $amddir}
+ MakeDir $tx
+}
+function TxPath($k){
+ if(!$pins.ContainsKey($k) -or $k -notmatch '^[A-Za-z0-9._-]+$'){throw 'journal name'}
+ if($amdPins.ContainsKey($k)){return [IO.Path]::Combine($amddir,$k)}
+ return [IO.Path]::Combine($dir,$k)
+}
+function TxSlot($prefix,$k){$null=TxPath $k;return [IO.Path]::Combine($tx,$prefix+$k)}
+function TxClean {
+ # Never discard rollback material until the intent has been atomically committed/removed.
+ if([IO.File]::Exists($log)){throw 'active transaction'}
+ foreach($f in [IO.Directory]::GetFileSystemEntries($tx)){
+  Secure $f;$n=[IO.Path]::GetFileName($f)
+  if($n -notmatch '^(old-|new-)([a-zA-Z0-9._-]+)$' -or !$pins.ContainsKey($Matches[2]) -or [IO.Directory]::Exists($f)){throw 'foreign transaction file'}
+  [IO.File]::Delete($f)
+ }
+}
+function TxTask {
+ $x=Lookup $root $name;if($x){SecureTask $x;if(!(TaskMatches $x $exe $dir $sid $true)){throw 'changed task'}}
+ return $x
+}
+function TxInfo($t){
+ if(!$t){return '0|0|0|0'}
+ $d=$t.Definition;return ("1|"+[int]($t.State -in @(2,4))+'|'+[int][bool]$t.Enabled+'|'+[int][bool]$d.Triggers.Item(1).Enabled)
+}
+function TxStage($k,[byte[]]$data){
+ $pn=$pins[$k];if($data.Length -ne $pn[0] -or (Hash $data) -ne $pn[1]){throw 'bad source before stop'}
+ $f=TxSlot 'new-' $k;NewFile $f $data;Secure $f;$null=Bytes $f $pn[0] $pn[1]
+}
+function TxBegin($keys,$t){
+ TxClean;$lines=@("1|$sid|$(TxInfo $t)")
+ foreach($k in $keys){
+  $p=TxPath $k;$pn=$pins[$k];$kind=FileState $p $pn[0] $pn[1];$has=Recorded $k
+  # The entire replacement comes from validated memory or the already verified upstream ZIP.
+  TxStage $k $payload[$k]
+  if($kind -eq 'prior'){
+   $pr=$prior[$k];$bytes=Bytes $p $pr[0] $pr[1];$bak=TxSlot 'old-' $k
+   NewFile $bak $bytes;Secure $bak;$null=Bytes $bak $pr[0] $pr[1]
+  }
+  $lines+=("$k|$kind|"+[int]$has)
+ }
+ $b=[Text.Encoding]::ASCII.GetBytes(($lines -join [char]10))
+ Atomic $log $b (Hash $b) 'missing' ''
+}
+function TxPlan {
+ Secure $log;if([IO.FileInfo]::new($log).Length -gt 8192){throw 'journal size'}
+ $ln=[IO.File]::ReadAllLines($log);$hd=$ln[0].Split('|')
+ if($hd.Length -ne 6 -or $hd[0] -ne '1' -or $hd[1] -ne $sid -or ($hd[2..5] -join '') -notmatch '^[01]{4}$'){throw 'journal identity'}
+ $rows=@();$seen=@{}
+ for($i=1;$i -lt $ln.Length;$i++){
+  $r=$ln[$i].Split('|');if($r.Length -ne 3 -or $r[1] -notin @('missing','prior','current','damaged') -or $r[2] -notin @('0','1') -or $seen.ContainsKey($r[0])){throw 'journal row'}
+  $null=TxPath $r[0];$seen[$r[0]]=$true;$rows+=,$r
+ }
+ if(!$seen.ContainsKey('PCBuddySensor.exe') -or ($seen.Count -ne 1 -and $seen.Count -ne $pins.Count)){throw 'incomplete journal'}
+ return @{header=$hd;rows=$rows}
+}
+function TxServiceTask($x,$h,$doStart){
+ $was=$h[2] -eq '1'
+ if(!$was){if($x){StopOwn $x;$root.DeleteTask($name,0)};return}
+ if(!$x){throw 'previous task missing'}
+ $en=$h[4] -eq '1';$tr=$h[5] -eq '1';$d=$x.Definition
+ if(([bool]$x.Enabled -ne $en) -or ([bool]$d.Triggers.Item(1).Enabled -ne $tr)){
+  $d.Settings.Enabled=$en;$d.Triggers.Item(1).Enabled=$tr
+  $x=$root.RegisterTaskDefinition($name,$d,20,$sid,$null,3,$x.GetSecurityDescriptor(7));$x=TxTask
+ }
+ if($doStart -and $h[3] -eq '1' -and $x.State -notin @(2,4)){$null=$x.Run($null)}
+}
+function TxRecover {
+ if(![IO.File]::Exists($log)){TxClean;return}
+ if(OtherOwners){throw 'shared recovery'}
+ $plan=TxPlan;$x=TxTask;$safe=$true
+ # Preflight every previous snapshot and live target before stopping anything.
+ foreach($r in $plan.rows){
+  $k,$kind,$mark=$r;$p=TxPath $k;$pn=$pins[$k]
+  if($kind -eq 'prior'){$pr=$prior[$k];$bak=TxSlot 'old-' $k;Secure $bak;$null=Bytes $bak $pr[0] $pr[1]}
+  if($kind -in @('damaged','missing')){$safe=$false}
+  if([IO.File]::Exists($p)){
+   Secure $p
+   if($kind -ne 'damaged' -and !(Pinned $p $pn[0] $pn[1]) -and !($kind -eq 'prior' -and (Pinned $p $pr[0] $pr[1]))){throw 'foreign recovery target'}
+  }elseif([IO.Directory]::Exists($p) -or $kind -eq 'current'){throw 'unexpected recovery target'}
+ }
+ StopOwn $x
+ foreach($r in $plan.rows){
+  $k,$kind,$mark=$r;$p=TxPath $k;$pn=$pins[$k]
+  if($kind -eq 'prior'){
+   $pr=$prior[$k];if(!(Pinned $p $pr[0] $pr[1])){
+    $b=Bytes (TxSlot 'old-' $k) $pr[0] $pr[1];$cur=if([IO.File]::Exists($p)){'replace'}else{'missing'}
+    Atomic $p $b $pr[1] $cur ''
+   }
+  }elseif($kind -eq 'missing' -and [IO.File]::Exists($p)){[IO.File]::Delete($p)}
+  # Never copy untrusted damaged bytes back into an executable location or run them.
+  # The old bytes either remain untouched, or the successful Replace already preserved them.
+  if($mark -eq '0' -and (Recorded $k)){[IO.File]::Delete([IO.Path]::Combine($state,'owner-'+$k))}
+ }
+ TxServiceTask $x $plan.header $safe
+ [IO.File]::Delete($log);TxClean
+}
+function TxApply($keys,$t){
+ TxBegin $keys $t
+ try{
+  StopOwn $t
+  foreach($k in $keys){$pn=$pins[$k];$b=Bytes (TxSlot 'new-' $k) $pn[0] $pn[1];Put (TxPath $k) $b $pn[1]}
+ }catch{TxRecover;throw}
+}
+function TxCommit {
+ if([IO.File]::Exists($log)){[IO.File]::Delete($log)}
+ TxClean
+}
+
+function TxFinishLaunch($t,$channel,$taskBefore,[bool]$taskChanged,[int]$rounds=24,[int]$delayMs=500){
+ $notBefore=0
+ if($t.State -ne 4){
+  # Unix timestamps have one-second resolution. Don't accept the previous worker's sample.
+  $notBefore=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()+1
+  $null=$t.Run($null)
+ }
+ for($i=0;$i -lt $rounds;$i++){
+  [Threading.Thread]::Sleep($delayMs)
+  $observed=$root.GetTask($name)
+  if($observed.State -eq 4 -and (Fresh $channel $notBefore)){
+   $last=TxTask
+   if($last -and $last.Enabled -and $last.State -eq 4){TxCommit;return 0}
+  }
+ }
+ # Last scheduler lookup MUST be after the wait, not the pre-launch COM object.
+ $last=TxTask
+ if($last -and $last.Enabled -and $last.State -eq 4){TxCommit;return 9}
+ if([IO.File]::Exists($log)){TxRecover}
+ elseif($taskChanged){TxServiceTask $last $taskBefore $true}
+ return 15
+}

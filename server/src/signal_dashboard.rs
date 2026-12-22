@@ -1,4 +1,5 @@
 // Signature colors: violet through electric blue on graphite. COLORREF is BGR.
+const GPU_STALE_MS: u64 = 10_000;
 const BG: u32 = 0x000c0908;
 
 const HEAD: u32 = 0x00fffaf8;
@@ -18,6 +19,7 @@ struct Reading {
     gt: Option<f64>,
     ram: Option<(u64, u64)>,
     vram: Option<(u64, u64)>,
+    gpu_stale: bool,
 }
 impl Reading {
     fn parse(v: &serde_json::Value) -> Self {
@@ -28,17 +30,22 @@ impl Reading {
                 .zip(v[b].as_u64())
                 .filter(|(u, t)| *t > 0 && u <= t)
         };
+        let gpu_stale = v["gpu_sample_age_ms"]
+            .as_u64()
+            .is_some_and(|age| age >= GPU_STALE_MS);
         Self {
+            gpu_stale,
             cpu: pct("cpu_percent"),
-            gpu: pct("gpu_percent"),
+            gpu: pct("gpu_percent").filter(|_| !gpu_stale),
             ct: temp("cpu_temp_c"),
-            gt: temp("gpu_temp_c"),
+            gt: temp("gpu_temp_c").filter(|_| !gpu_stale),
             ram: mem("ram_used_bytes", "ram_total_bytes"),
-            vram: mem("vram_used_bytes", "vram_total_bytes"),
+            vram: mem("vram_used_bytes", "vram_total_bytes").filter(|_| !gpu_stale),
         }
     }
     fn demo() -> Self {
         Self {
+            gpu_stale: false,
             cpu: Some(17.),
             gpu: Some(32.),
             ct: Some(46.),
@@ -63,7 +70,13 @@ impl Reading {
             3 => "Горячо!",
             2 => "Под нагрузкой",
             1 => "Отдыхаю",
-            _ if self.cpu.is_none() && self.gpu.is_none() && self.ram.is_none() => "Получаю данные",
+            _ if self.cpu.is_none()
+                && self.gpu.is_none()
+                && self.ct.is_none()
+                && self.gt.is_none() =>
+            {
+                "Жду показания"
+            }
             _ => "Всё в норме",
         }
     }
@@ -72,8 +85,9 @@ struct Live {
     value: Cell<Reading>,
     closed: Cell<bool>,
     busy: std::sync::Arc<AtomicBool>,
-    result: std::sync::Arc<std::sync::Mutex<Option<Reading>>>,
+    result: std::sync::Arc<std::sync::Mutex<Option<(Instant, Reading)>>>,
     last: Cell<Option<Instant>>,
+    received: Cell<Option<Instant>>,
     origin: Instant,
     blink: Cell<bool>,
 }
@@ -89,6 +103,7 @@ impl Live {
             busy: Arc::new(AtomicBool::new(false)),
             result: Arc::new(std::sync::Mutex::new(None)),
             last: Cell::new(None),
+            received: Cell::new(None),
             origin: Instant::now(),
             blink: Cell::new(false),
         }
@@ -104,9 +119,10 @@ impl Live {
         if std::thread::Builder::new()
             .name("signal-visible-snapshot".into())
             .spawn(move || {
-                let frame = Reading::parse(&crate::pc::system_status());
+                let at = Instant::now();
+                let frame = Reading::parse(&crate::pc::dashboard_status());
                 if let Ok(mut r) = result.lock() {
-                    *r = Some(frame);
+                    *r = Some((at, frame));
                 }
                 busy.store(false, Ordering::Release);
             })
@@ -114,6 +130,23 @@ impl Live {
         {
             self.busy.store(false, Ordering::Release);
         }
+    }
+    fn next_tick_ms(&self) -> u32 {
+        // Wake for an actual blink edge or a requested sample, not six times a second forever.
+        let phase = (self.origin.elapsed().as_millis() % 4120) as u32;
+        let blink = if phase < 200 {
+            200 - phase
+        } else {
+            4120 - phase
+        };
+        let sample = if self.busy.load(Ordering::Acquire) {
+            180
+        } else {
+            self.last.get().map_or(1, |t| {
+                3000u32.saturating_sub(t.elapsed().as_millis().min(3000) as u32)
+            })
+        };
+        blink.min(sample).clamp(16, 1000)
     }
     unsafe fn tick(&self, hwnd: HWND) {
         if self.closed.get() || IsWindowVisible(hwnd) == 0 {
@@ -126,14 +159,29 @@ impl Live {
         {
             self.request();
         }
-        if let Ok(mut r) = self.result.lock() {
-            if let Some(v) = r.take() {
-                self.value.set(v);
-                let mut bounds = rect(0, 0, 0, 0);
-                GetClientRect(hwnd, &mut bounds);
-                bounds.bottom = lower_y(bounds.bottom, dpi(hwnd));
-                InvalidateRect(hwnd, &bounds, 0);
-            }
+        let fresh = self
+            .result
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+            .filter(|(at, _)| at.elapsed() < Duration::from_secs(10));
+        let expired = self
+            .received
+            .get()
+            .is_some_and(|at| at.elapsed() >= Duration::from_secs(10));
+        if let Some((at, value)) = fresh {
+            self.received.set(Some(at));
+            self.value.set(value);
+        } else if expired {
+            self.received.set(None);
+            self.value.set(Reading::default());
+        }
+        if fresh.is_some() || expired {
+            let mut bounds = rect(0, 0, 0, 0);
+            GetClientRect(hwnd, &mut bounds);
+            bounds.bottom = lower_y(bounds.bottom, dpi(hwnd));
+            InvalidateRect(hwnd, &bounds, 0);
+            update_accessible(hwnd, &self.value.get());
         }
         let closed = self.origin.elapsed().as_millis() % 4120 < 200;
         if self.blink.replace(closed) != closed {
@@ -163,7 +211,7 @@ fn geom(w: i32, h: i32, d: u32) -> (RECT, RECT, [RECT; 2]) {
     let second = rect(x, cy + k(40), w - pad, cy + k(73));
     (l, q, [second, first])
 }
-unsafe fn button(dc: HDC, r: RECT, id: u16, shown: bool, flags: u32, d: u32) {
+unsafe fn button(dc: HDC, r: RECT, id: u16, mode: Reveal, flags: u32, d: u32) {
     let primary = id == REVEAL;
     let k = |v| px(d, v);
     let disabled = flags & 0x06 != 0;
@@ -216,12 +264,7 @@ unsafe fn button(dc: HDC, r: RECT, id: u16, shown: bool, flags: u32, d: u32) {
             );
         }
     }
-    let text = match (id, shown) {
-        (REVEAL, true) => "Показать QR",
-        (REVEAL, false) => "Показать код",
-        (_, true) => "Скопировать код",
-        _ => "Свернуть в трей",
-    };
+    let text = button_name(id, mode);
     let off = if active { k(1) } else { 0 };
     label(
         dc,
@@ -252,6 +295,17 @@ unsafe fn layout(hwnd: HWND, s: &State) {
             );
         }
     }
+    let summary = GetDlgItem(hwnd, SUMMARY as i32);
+    if !summary.is_null() {
+        MoveWindow(
+            summary,
+            px(d, 32),
+            r.bottom - px(d, 31),
+            (r.right - 2 * px(d, 32)).max(1),
+            px(d, 26).max(1),
+            1,
+        );
+    }
     s.dpi.set(d);
 }
 struct QrBox {
@@ -279,7 +333,15 @@ fn decimal(v: f64) -> String {
         .trim_end_matches('.')
         .replace('.', ",")
 }
-unsafe fn panel(dc: HDC, w: i32, h: i32, d: u32, s: &State, include_buttons: bool) {
+unsafe fn panel(
+    dc: HDC,
+    w: i32,
+    h: i32,
+    d: u32,
+    s: &State,
+    include_buttons: bool,
+    header_only: bool,
+) {
     let k = |v| px(d, v);
     let scale = d as f32 / 96.;
     let sf = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
@@ -311,14 +373,26 @@ unsafe fn panel(dc: HDC, w: i32, h: i32, d: u32, s: &State, include_buttons: boo
         a.pill(
             rect(pad + k(188), k(26), pad + k(199), k(37)),
             k(8) as f32,
-            (0xff36db9b, 0xff36db9b),
+            if s.invite.borrow().pairing.is_empty() {
+                (0xff93909b, 0xff93909b)
+            } else {
+                (0xff36db9b, 0xff36db9b)
+            },
             None,
         );
     }
-    let short = s.address.strip_prefix("https://").unwrap_or(&s.address);
+    let data = s.invite.borrow();
+    let short = data
+        .address
+        .strip_prefix("https://")
+        .unwrap_or(&data.address);
     draw(
         rect(pad + k(209), k(11), w - pad, k(51)),
-        &format!("{}  ·  {}", if s.smoke { "Демо" } else { "В сети" }, short),
+        &if short.is_empty() {
+            data.status.clone()
+        } else {
+            format!("{}  ·  {}", data.status, short)
+        },
         15,
         450,
         MUTED,
@@ -383,12 +457,14 @@ unsafe fn panel(dc: HDC, w: i32, h: i32, d: u32, s: &State, include_buttons: boo
             650,
             HEAD,
         );
-        let sub = if i < 2 {
+        let sub = if (i == 1 || i == 3) && v.gpu_stale {
+            "Устарело".into()
+        } else if i < 2 {
             (if i == 0 { v.ct } else { v.gt })
                 .map(|n| format!("{} °C", n.round() as i32))
                 .unwrap_or_else(|| "Нет датчика".into())
         } else {
-            mem.map(|(_, t)| format!("из {} ГБ", decimal(t as f64 / 1073741824.)))
+            mem.map(|(_, t)| format!("из {} ГиБ", decimal(t as f64 / 1073741824.)))
                 .unwrap_or_else(|| "Нет данных".into())
         };
         let tempcol = if i < 2 && (if i == 0 { v.ct } else { v.gt }).is_some_and(|n| n >= 85.) {
@@ -424,9 +500,12 @@ unsafe fn panel(dc: HDC, w: i32, h: i32, d: u32, s: &State, include_buttons: boo
             }
         }
     }
+    if header_only {
+        return;
+    }
     brush(dc, &rect(pad, y, w - pad, y + 1), RULE);
     let mid = (intro.top + intro.bottom) / 2;
-    if !s.show.get() {
+    if s.render_mode() != Reveal::Text {
         let tall = k(76);
         brush(
             dc,
@@ -447,41 +526,58 @@ unsafe fn panel(dc: HDC, w: i32, h: i32, d: u32, s: &State, include_buttons: boo
             400,
             MUTED,
         );
-        let q = qrbox(w, h, d, s.code.width());
-        let n = s.code.width() as i32;
-        let (x, yy, st) = (q.left, q.top, q.step);
-        let a = rect(x - 4 * st, yy - 4 * st, x + (n + 4) * st, yy + (n + 4) * st);
-        if let Some(ref g) = g {
-            g.pill(
-                rect(a.left - k(4), a.top - k(4), a.right + k(4), a.bottom + k(4)),
-                k(5) as f32,
-                (0, 0),
-                Some((art::A, art::B, scale)),
-            );
-        }
-        brush(dc, &a, WHITE);
-        for row in 0..n {
-            let mut col = 0;
-            while col < n {
-                if s.code[(col as usize, row as usize)] == Color::Light {
-                    col += 1;
-                    continue;
-                }
-                let start = col;
-                while col < n && s.code[(col as usize, row as usize)] == Color::Dark {
-                    col += 1;
-                }
-                brush(
-                    dc,
-                    &rect(
-                        x + start * st,
-                        yy + row * st,
-                        x + col * st,
-                        yy + (row + 1) * st,
-                    ),
-                    0,
+        if let Some(code) = data.code.as_ref().filter(|_| s.render_mode() == Reveal::Qr) {
+            let q = qrbox(w, h, d, code.width());
+            let n = code.width() as i32;
+            let (x, yy, st) = (q.left, q.top, q.step);
+            let a = rect(x - 4 * st, yy - 4 * st, x + (n + 4) * st, yy + (n + 4) * st);
+            if let Some(ref g) = g {
+                g.pill(
+                    rect(a.left - k(4), a.top - k(4), a.right + k(4), a.bottom + k(4)),
+                    k(5) as f32,
+                    (0, 0),
+                    Some((art::A, art::B, scale)),
                 );
             }
+            brush(dc, &a, WHITE);
+            for row in 0..n {
+                let mut col = 0;
+                while col < n {
+                    if code[(col as usize, row as usize)] == Color::Light {
+                        col += 1;
+                        continue;
+                    }
+                    let start = col;
+                    while col < n && code[(col as usize, row as usize)] == Color::Dark {
+                        col += 1;
+                    }
+                    brush(
+                        dc,
+                        &rect(
+                            x + start * st,
+                            yy + row * st,
+                            x + col * st,
+                            yy + (row + 1) * st,
+                        ),
+                        0,
+                    );
+                }
+            }
+        } else {
+            label(
+                dc,
+                qr,
+                if data.pairing.is_empty() {
+                    "Нет подключения"
+                } else {
+                    "QR-код скрыт"
+                },
+                k(16),
+                500,
+                MUTED,
+                DT_CENTER | DT_SINGLELINE | DT_VCENTER,
+                false,
+            );
         }
     } else {
         let a = rect(pad, intro.top + k(26), qr.right - k(5), intro.bottom - k(1));
@@ -494,7 +590,7 @@ unsafe fn panel(dc: HDC, w: i32, h: i32, d: u32, s: &State, include_buttons: boo
         );
         let per = ((a.right - a.left) / k(9).max(1)).clamp(8, 160) as usize;
         let mut wrap = String::new();
-        for (i, c) in s.pairing.chars().enumerate() {
+        for (i, c) in data.pairing.chars().enumerate() {
             if i > 0 && i % per == 0 {
                 wrap.push('\n');
             }
@@ -536,7 +632,7 @@ unsafe fn panel(dc: HDC, w: i32, h: i32, d: u32, s: &State, include_buttons: boo
                 dc,
                 r,
                 id,
-                s.show.get(),
+                s.render_mode(),
                 if id == REVEAL { s.demo_button_flags } else { 0 },
                 d,
             );
@@ -562,7 +658,7 @@ mod signal_tests {
     #[test]
     fn state_logic() {
         let mut v = Reading::default();
-        assert_eq!(v.text(), "Получаю данные");
+        assert_eq!(v.text(), "Жду показания");
         v.cpu = Some(5.);
         v.gpu = Some(7.);
         assert_eq!(v.mood(), 1);
@@ -575,11 +671,44 @@ mod signal_tests {
         assert_eq!(v.mood(), 0);
     }
     #[test]
+    fn only_memory_is_not_a_healthy_load_sample() {
+        for age in [0, GPU_STALE_MS] {
+            let v = Reading::parse(
+                &serde_json::json!({"ram_used_bytes":1,"ram_total_bytes":4, "gpu_sample_age_ms":age,"gpu_percent":null,"gpu_temp_c":null}),
+            );
+            assert_eq!(v.text(), "Жду показания");
+        }
+        let v = Reading::parse(
+            &serde_json::json!({"ram_used_bytes":1,"ram_total_bytes":4,"gpu_percent":100,"gpu_temp_c":95, "gpu_sample_age_ms":GPU_STALE_MS}),
+        );
+        assert_eq!(v.text(), "Жду показания");
+        let v = Reading::parse(&serde_json::json!({"cpu_temp_c":90}));
+        assert_eq!(v.text(), "Горячо!");
+    }
+    #[test]
     fn invalid_metrics_are_not_zeroes() {
         let v = Reading::parse(
             &serde_json::json!({"cpu_percent":102,"gpu_temp_c":false,"ram_used_bytes":7,"ram_total_bytes":4}),
         );
         assert!(v.cpu.is_none() && v.gt.is_none() && v.ram.is_none());
+    }
+    #[test]
+    fn stale_gpu_does_not_drive_mood() {
+        let v = Reading::parse(
+            &serde_json::json!({"cpu_percent":25,"gpu_percent":99,"gpu_temp_c":100,"gpu_sample_age_ms":10001,"vram_used_bytes":1,"vram_total_bytes":2}),
+        );
+        assert!(v.gpu_stale && v.gpu.is_none() && v.gt.is_none() && v.vram.is_none());
+        assert_eq!(v.mood(), 0);
+    }
+    #[test]
+    fn memory_is_binary_and_small_displays_fit() {
+        assert_eq!(decimal((1u64 << 30) as f64 / 1073741824.), "1");
+        for (w, h, d) in [(1340, 680, 144), (1000, 510, 192), (750, 488, 120)] {
+            let d = layout_dpi(d, w, h);
+            let (_, qr, b) = geom(w, h, d);
+            assert!(b[0].bottom <= h - px(d, 36) && b[1].top - px(d, 67) >= lower_y(h, d));
+            assert!(qr.bottom <= h && qr.top < qr.bottom);
+        }
     }
     #[test]
     fn qr_modules_and_button_layout() {

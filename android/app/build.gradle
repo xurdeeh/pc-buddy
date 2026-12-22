@@ -1,17 +1,41 @@
 plugins { id 'com.android.application'; id 'org.jetbrains.kotlin.android' }
+// Robolectric otherwise downloads SDKs through a separate Maven resolver, bypassing Gradle verification.
+// Resolve each version separately so Gradle does not select just the highest one.
+def testSdks = ['10-robolectric-5803371-i7','14-robolectric-10818077-i7','15-robolectric-12650502-i7'].withIndex().collect { version, index ->
+    def cfg = configurations.create("robolectricSdk" + index) { canBeConsumed = false; transitive = false }
+    dependencies.add(cfg.name, "org.robolectric:android-all-instrumented:" + version)
+    cfg
+}
+def sdkDir = layout.buildDirectory.dir('robolectric-sdks')
+def stageSdks = tasks.register('stageRobolectricSdks', Sync) { testSdks.each { from(it) }; into(sdkDir) }
 android {
+    buildFeatures { buildConfig true }
     namespace 'ru.pocketpc.remote'
     compileSdk 35
     buildToolsVersion '35.0.0'
     defaultConfig {
-        def releaseBase = (project.findProperty('pcBuddyReleaseBase') ?: System.getenv('PC_BUDDY_RELEASE_BASE') ?: 'https://github.com/xurdeeh/pc-buddy/releases/latest/download/').toString().trim()
-        if (releaseBase && !(releaseBase ==~ /^https:\/\/[A-Za-z0-9.-]+\/[A-Za-z0-9_\/.\-]*\/$/)) throw new GradleException('pcBuddyReleaseBase must be a fixed HTTPS directory URL ending with a slash')
-        resValue 'string', 'pc_buddy_release_base', releaseBase
+        def official = 'https://github.com/xurdeeh/pc-buddy/releases/latest/download/'
+        def configured = providers.gradleProperty('pcBuddyReleaseBase').orElse('disabled').get().trim()
+        def releaseBase = configured == 'disabled' ? '' : configured
+        if (releaseBase && !(releaseBase ==~ /^https:\/\/[A-Za-z0-9.-]+\/[A-Za-z0-9_\/.\-]*\/$/)) throw new GradleException('pcBuddyReleaseBase must be disabled or a fixed HTTPS directory URL ending with a slash')
+        def officialKey = file('src/main/res/raw/release_public_key.txt').text.trim().toLowerCase(java.util.Locale.ROOT)
+        def canonical = '1cb99c9c6a76c6f1ae2c1fae27e3332070b57dd4a1126b526150fadec7859793'
+        def digest = { String point -> java.security.MessageDigest.getInstance('SHA-256').digest(point.getBytes('US-ASCII')).encodeHex().toString() }
+        def signingPoint = providers.gradleProperty('pcBuddyReleasePublicKey').orElse('').get().trim()
+        if (releaseBase == official) {
+            if (digest(officialKey) != canonical) throw new GradleException('Official channel key fingerprint mismatch')
+            if (signingPoint && signingPoint != officialKey) throw new GradleException('Official channel requires its pinned publisher key')
+            signingPoint = officialKey
+        } else if (releaseBase && (!(signingPoint ==~ /04[0-9a-f]{128}/) || digest(signingPoint) == canonical)) {
+            throw new GradleException('A custom release channel requires its own P-256 public key')
+        }
+        resValue 'string', 'pc_buddy_release_base', releaseBase ?: 'disabled'
+        resValue 'string', 'pc_buddy_release_point', releaseBase ? signingPoint : 'disabled'
         applicationId 'ru.pocketpc.remote'
         minSdk 29
         targetSdk 35
-        versionCode 5
-        versionName '1.2.2'
+        versionCode 6
+        versionName '1.2.3'
     }
     testOptions {
         unitTests.includeAndroidResources = true
@@ -20,7 +44,9 @@ android {
             inputs.property 'withDryRun', System.getenv('POCKET_DRYRUN_EXE') ?: ''
             inputs.property 'dryRunLoopback', System.getenv('POCKET_DRYRUN_LOOPBACK') ?: ''
             if(System.getenv('POCKET_DRYRUN_EXE')) inputs.file(System.getenv('POCKET_DRYRUN_EXE'))
-            systemProperty 'robolectric.dependency.repo.url', 'https://repo.maven.apache.org/maven2'
+            dependsOn stageSdks
+            systemProperty 'robolectric.offline', 'true'
+            systemProperty 'robolectric.dependency.dir', sdkDir.get().asFile.absolutePath
         }
     }
     compileOptions { sourceCompatibility JavaVersion.VERSION_1_8; targetCompatibility JavaVersion.VERSION_1_8 }
@@ -29,6 +55,12 @@ android {
 dependencies {
     implementation 'com.google.zxing:core:3.5.3'
     testImplementation 'org.robolectric:robolectric:4.14.1'
+    constraints {
+        testImplementation 'com.google.guava:guava:33.8.0-jre'
+        testImplementation 'org.bouncycastle:bcprov-jdk18on:1.87'
+    }
     testImplementation 'junit:junit:4.13.2'
-    testImplementation 'org.json:json:20240303'
+    testImplementation 'org.json:json:20261213'
 }
+
+dependencyLocking { lockAllConfigurations() }

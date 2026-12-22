@@ -1,11 +1,12 @@
 ﻿[CmdletBinding()]
 param(
  [string]$ServerExe,[string]$UpdaterExe,[string]$Icon,
- [string]$ProductName='PC Buddy',[string]$Version='1.2.0',
+ [string]$ProductName='PC Buddy',[string]$Version,
  [switch]$TestFixture,[string]$FixtureFamily,[string]$SensorSetup,[string]$SensorSha256,[switch]$PublicRelease,[switch]$SensorFixture,[string]$LicensesDir,[switch]$WithoutSensor
 )
 $ErrorActionPreference='Stop'
 $root=Split-Path -Parent $PSScriptRoot;$src=Join-Path $PSScriptRoot 'src'
+if(!$Version){$cargo=[IO.File]::ReadAllText((Join-Path $root 'server\Cargo.toml'));if($cargo -notmatch '(?m)^version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"\s*$'){throw 'Cannot determine package version'};$Version=$Matches[1]}
 if(!$ServerExe){$ServerExe=Join-Path $root 'server\target\release\pocket-pc-remote.exe'}
 if(!$UpdaterExe){$UpdaterExe=Join-Path $root 'server\target\release\PocketPCRemoteUpdate.exe'}
 if(!$Icon){$Icon=Join-Path $root 'server\assets\signal.ico'}
@@ -29,13 +30,15 @@ if($TestFixture){
  $stream=[IO.File]::Open($localIcon,'CreateNew');try{[Drawing.SystemIcons]::Application.Save($stream)}finally{$stream.Dispose()}
  SaveUtf8 (Join-Path $work 'Fixture.cs') ('[assembly:System.Reflection.AssemblyVersion("'+ $Version +'.0")]internal static class Fixture { public static int Main(){return 0;} }')
  Run $csc @('/nologo','/target:winexe',"/out:$work\PocketPCRemote.exe","$work\Fixture.cs")
- SaveUtf8 (Join-Path $work 'HelperFixture.cs') '[assembly:System.Reflection.AssemblyVersion("1.2.0.0")]internal static class Fixture { public static int Main(){return 0;} }'
+ SaveUtf8 (Join-Path $work 'HelperFixture.cs') ('[assembly:System.Reflection.AssemblyVersion("'+$Version+'.0")]internal static class Fixture { public static int Main(){return 0;} }')
  Run $csc @('/nologo','/target:winexe',"/out:$work\PocketPCRemoteUpdate.exe","$work\HelperFixture.cs")
 }else{
  foreach($p in @($ServerExe,$UpdaterExe,$Icon)){if(!(Test-Path -LiteralPath $p -PathType Leaf)){throw "Release input missing: $p"}}
  $ver=[Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-Path -LiteralPath $ServerExe).Path)
  $serverVersion=('{0}.{1}.{2}' -f $ver.FileMajorPart,$ver.FileMinorPart,$ver.FileBuildPart)
  if($serverVersion -ne $Version){throw "MSI version $Version does not match Windows app $serverVersion"}
+ $updaterInfo=[Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-Path -LiteralPath $UpdaterExe).Path)
+ if(('{0}.{1}.{2}' -f $updaterInfo.FileMajorPart,$updaterInfo.FileMinorPart,$updaterInfo.FileBuildPart) -ne $Version){throw 'Updater PE version differs from chosen MSI version'}
  Copy-Item -LiteralPath $ServerExe -Destination (Join-Path $work 'PocketPCRemote.exe')
  Copy-Item -LiteralPath $UpdaterExe -Destination (Join-Path $work 'PocketPCRemoteUpdate.exe')
  Copy-Item -LiteralPath $Icon -Destination $localIcon
@@ -72,7 +75,7 @@ $ProductName для Windows · $Version
 
 Основная программа работает без администратора. В Windows Параметры → Приложения → Установленные приложения выберите $ProductName для удаления. Личные настройки и измеритель температуры останутся.
 
-Установщик позволяет необязательно добавить узкое правило для телефона (отдельный запрос UAC). Только текущий физический интерфейс, локальный IPv4 и его подсеть, порт TCP 47823 и установленный PocketPCRemote.exe; никакой настройки маршрутизатора. В общедоступном профиле только повторение ранее явно разрешённого правила для прежней программы и ровно той же сети. Если настройка отклонена, существующие правила не меняются. После удаления приложения либо смены папки удалите его прежнее правило при наличии: Win+R → wf.msc → Правила для входящих подключений → «PC Buddy: домашняя сеть (установленная версия)», предварительно проверьте во вкладке Программы и службы старый полный путь. Не удаляйте правила для действующих установок. Автоматического удаления общесистемных правил при удалении программы без прав администратора нет.
+Установщик позволяет необязательно добавить узкое правило для телефона (отдельный запрос UAC). Только текущий физический интерфейс, локальный IPv4 и его подсеть, порт TCP 47823 и установленный PocketPCRemote.exe; никакой настройки маршрутизатора. В общедоступном профиле мастер не создаёт и не изменяет правил, даже если осталось прежнее разрешение. Используйте доверенную частную домашнюю сеть. При смене DHCP повторно запустите полный мастер и подтвердите обновление только собственного узкого правила. Если настройка отклонена, существующие правила не меняются. После удаления приложения либо смены папки удалите его прежнее правило при наличии: Win+R → wf.msc → Правила для входящих подключений → «PC Buddy: домашняя сеть (установленная версия)», предварительно проверьте во вкладке Программы и службы старый полный путь. Не удаляйте правила для действующих установок. Автоматического удаления общесистемных правил при удалении программы без прав администратора нет.
 
 Канал обновлений проверяет подпись выпуска. Если адрес не был встроен при сборке, разработчик указывает HTTPS-адрес публичного канала одной строкой в update-channel.txt рядом с приложением. При отсутствии адреса и подписанного релиза загрузка не производится. Следующий пакет появится после публикации подписанного релиза. Параметры публичного канала описаны в документации к обновлениям. Для обновления телефона с компьютера используйте ранее сопряжённое защищённое соединение.
 "@
@@ -114,17 +117,25 @@ Run (Join-Path $work 'MsiBuilder.exe') @($work,$ProductName,$Version,$mode)
 $hash=(Get-FileHash -LiteralPath (Join-Path $work 'Payload.msi') -Algorithm SHA256).Hash
 $reg=if($TestFixture){'Software\PocketPCRemoteInstallerTest'}else{'Software\PocketPCRemote\Setup'}
 $display=if($TestFixture){$ProductName+' QA'}else{$ProductName}
-$brand='internal static class Brand { public const string Name="'+$display+'", Folder="'+$ProductName+'", Version="'+$Version+'", FileVersion="'+$Version+'.4", RegKey=@"'+$reg+'", Sha256="'+$hash+'"; public const bool Fixture='+$TestFixture.IsPresent.ToString().ToLowerInvariant()+'; }'
+$brand='internal static class Brand { public const string Name="'+$display+'", Folder="'+$ProductName+'", Version="'+$Version+'", FileVersion="'+$Version+'.0", RegKey=@"'+$reg+'", Sha256="'+$hash+'"; public const bool Fixture='+$TestFixture.IsPresent.ToString().ToLowerInvariant()+'; }'
+$mainSha=(Get-FileHash -LiteralPath (Join-Path $work 'PocketPCRemote.exe')).Hash;$helperSha=(Get-FileHash -LiteralPath (Join-Path $work 'PocketPCRemoteUpdate.exe')).Hash
+$productCode=[IO.File]::ReadAllText((Join-Path $work 'product-code.txt')).Trim();[void][guid]::Parse($productCode)
+$upgradeCode=((Get-Content -LiteralPath (Join-Path $work 'Property.idt') | Where-Object {$_ -match '^UpgradeCode\t'}) -split [char]9)[1]
+$appComponent=((Get-Content -LiteralPath (Join-Path $work 'Component.idt') | Where-Object {$_ -match '^CAppExe\t'}) -split [char]9)[1]
+[void][guid]::Parse($upgradeCode);[void][guid]::Parse($appComponent)
+$brand=$brand.Replace('; public const bool Fixture','; public const string UpgradeCode="'+$upgradeCode+'", AppComponent="'+$appComponent+'", MainSha256="'+$mainSha+'", HelperSha256="'+$helperSha+'", ProductCode="'+$productCode+'"; public const bool Fixture')
 if($hasSensor){$brand=$brand.Replace('; public const bool Fixture','; public const string SensorHash="'+$SensorSha256+'"; public const bool Fixture')}
 SaveUtf8 (Join-Path $work 'Brand.cs') $brand
-$name=($ProductName -replace '\s+','-')+'-Setup-'+$Version+'-x64-r4'
+$name=($ProductName -replace '\s+','-')+'-Setup-'+$Version+'-x64-local'
 if($PublicRelease){$name=($ProductName -replace '\s+','-')+'-Setup-'+$Version+'-x64'}
 if($TestFixture){$name+='-QA'}
 $out=Join-Path $work ($name+'.exe')
-$compilerArgs=@('/nologo','/optimize+','/platform:x64','/target:winexe','/reference:System.Windows.Forms.dll','/reference:System.Drawing.dll',"/win32icon:$localIcon","/win32manifest:$src\app.manifest","/out:$out","/resource:$work\Payload.msi,Payload.msi","/resource:$src\Firewall.ps1,Firewall.ps1","$work\Brand.cs","$src\Setup.cs","$src\Safety.cs")
+$xml=[IO.File]::ReadAllText((Join-Path $src 'app.manifest'));SaveUtf8 (Join-Path $work 'app.manifest') ($xml.Replace('VERSION_PLACEHOLDER',($Version+'.0')))
+$compilerArgs=@('/nologo','/optimize+','/platform:x64','/target:winexe','/reference:System.Windows.Forms.dll','/reference:System.Drawing.dll',"/win32icon:$localIcon","/win32manifest:$work\app.manifest","/out:$out","/resource:$work\Payload.msi,Payload.msi","/resource:$src\Firewall.ps1,Firewall.ps1","$work\Brand.cs","$src\Setup.cs","$src\Safety.cs")
 if($hasSensor){$compilerArgs+=@('/define:SENSOR_ADDON',"/resource:$sensorCopy,SensorSetup.exe","$src\SensorAddon.cs")}
 Run $csc $compilerArgs
 if(!$TestFixture){
+ [IO.Directory]::CreateDirectory((Join-Path $root 'dist'))|Out-Null
  $dest=Join-Path (Join-Path $root 'dist') ($name+'.exe')
  Copy-Item -LiteralPath $out -Destination $dest -Force
  Write-Output "INSTALLER=$dest"

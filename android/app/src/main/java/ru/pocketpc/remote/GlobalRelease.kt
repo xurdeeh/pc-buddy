@@ -94,25 +94,35 @@ internal class PublicFeed(base:String,private val key:String,private val dial:(U
 internal object GlobalRelease {
     const val JOB=482731;private const val DAY=86400000L
     fun base(c:Context)=c.getString(R.string.pc_buddy_release_base).trim()
-    fun configured(c:Context)=base(c).isNotEmpty()
+    fun configured(c:Context)=base(c).let{it.isNotEmpty() && it!="disabled"}
     private fun prefs(c:Context)=c.getSharedPreferences("global_releases_v1",Context.MODE_PRIVATE)
-    fun cached(c:Context):UpdateInfo?=runCatching{val str=prefs(c).getString("pending",null)?:return null;val info=UpdateInfo.parse(JSONObject(str))
+    fun cached(c:Context):UpdateInfo?=runCatching{if(!configured(c))return null;val str=prefs(c).getString("pending",null)?:return null;val info=UpdateInfo.parse(JSONObject(str))
         info.takeIf{it.code>AppUpdate.currentCode(c)&&AppUpdate.ready(c,it).isFile}
     }.getOrNull()
-    @Synchronized fun check(c:Context,force:Boolean):UpdateInfo?{
+    @Synchronized fun check(c:Context,force:Boolean,allowMetered:Boolean=false):UpdateInfo?{
         if(!configured(c))return null
         val p=prefs(c);val now=System.currentTimeMillis()
         if(!force && (now-p.getLong("last",0L)) in 0 until DAY)return cached(c)
-        val key=c.resources.openRawResource(R.raw.release_public_key).bufferedReader().use{it.readText().trim()}
+        val key=c.getString(R.string.pc_buddy_release_point)
         val feed=PublicFeed(base(c),key);val info=feed.latest();val found=info?.takeIf{it.code>AppUpdate.currentCode(c)}
         if(found!=null){
-            AppUpdate.acquire(c,found){f->feed.download(found,f)}
-            p.edit().putString("pending",JSONObject().put("sha256",found.sha).put("version",found.version).put("version_code",found.code).put("size",found.size).toString()).putLong("last",now).apply()
-        }else{p.edit().remove("pending").putLong("last",now).apply()}
+            if(!AppUpdate.ready(c,found).isFile)requireDownloadNetwork(metered(c),allowMetered)
+            AppUpdate.acquire(c,found,AppUpdate.Source.PUBLIC){f->
+                requireDownloadNetwork(metered(c),allowMetered)
+                feed.download(found,f)
+            }
+        }
+        saveOffer(p,found,now)
         return found
     }
+    internal fun saveOffer(p:android.content.SharedPreferences,offer:UpdateInfo?,now:Long){
+        synchronized(OfferStore.gate){p.edit().putString("pending",offer?.json()?.toString()).putLong("last",now).apply()}
+    }
+    class MeteredDownloadDeferred:IOException()
+    fun requireDownloadNetwork(metered:Boolean,consent:Boolean){if(metered && !consent)throw MeteredDownloadDeferred()}
+    fun metered(c:Context)=c.getSystemService(android.net.ConnectivityManager::class.java)?.isActiveNetworkMetered!=false
     fun schedule(c:Context){
-        if(!configured(c))return
+        if(!configured(c)){c.getSystemService(JobScheduler::class.java).cancel(JOB);return}
         val jobs=c.getSystemService(JobScheduler::class.java);if(jobs.getPendingJob(JOB)!=null)return
         jobs.schedule(JobInfo.Builder(JOB,ComponentName(c,ReleaseCheckJob::class.java)).setRequiredNetworkType(JobInfo.NETWORK_TYPE_UNMETERED)
             .setPeriodic(DAY).setPersisted(true).build())

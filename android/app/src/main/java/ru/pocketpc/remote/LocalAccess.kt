@@ -17,21 +17,25 @@ import javax.crypto.spec.GCMParameterSpec
 import javax.net.ssl.HttpsURLConnection
 
 class WifiUnavailable:IOException()
+internal fun <N,T> onSelectedLan(select:()->N,unmetered:(N)->Boolean?,consent:Boolean?,open:(N)->T):T {
+    val selected=select() // Check and open the same Network, never the default or a second lookup.
+    if(consent!=null)GlobalRelease.requireDownloadNetwork(unmetered(selected)!=true,consent)
+    return open(selected)
+}
 fun localApi(context:Context,pair:Pairing):RemoteApi {
     val cm=context.getSystemService(ConnectivityManager::class.java)
     // Numeric address was already validated as RFC1918; never invoke DNS for a hostname.
     val ip=InetAddress.getByAddress(pair.host.split('.').map{it.toInt().toByte()}.toByteArray())
-    return RemoteApi(pair){url->
-        val wifi=cm.allNetworks.firstOrNull{net->
+    return RemoteApi(pair,BoundRoute{url,consent->onSelectedLan({
+        cm.allNetworks.firstOrNull{net->
             val caps=cm.getNetworkCapabilities(net)
             caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)==true && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
                 && cm.getLinkProperties(net)?.routes?.any{r-> r.destination.prefixLength>0 && r.destination.contains(ip) && r.gateway?.isAnyLocalAddress!=false }==true
         } ?: throw WifiUnavailable()
-        wifi.openConnection(url,Proxy.NO_PROXY) as HttpsURLConnection
-    }
+    },{net->cm.getNetworkCapabilities(net)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)},consent){net->net.openConnection(url,Proxy.NO_PROXY) as HttpsURLConnection}})
 }
-class Vault(context:Context) {
-    private val prefs=context.getSharedPreferences("private_pair",Context.MODE_PRIVATE)
+class Vault(private val context:Context) {
+    private val prefs by lazy { context.getSharedPreferences("private_pair",Context.MODE_PRIVATE) }
     private val alias="ru.pocketpc.remote.pair.v1"
     private fun key():SecretKey {
         val ks=KeyStore.getInstance("AndroidKeyStore").apply{load(null)}
@@ -52,5 +56,5 @@ class Vault(context:Context) {
         val c=Cipher.getInstance("AES/GCM/NoPadding"); c.init(Cipher.DECRYPT_MODE,key(),GCMParameterSpec(128,bytes.copyOfRange(0,12)))
         return String(c.doFinal(bytes,12,bytes.size-12),Charsets.UTF_8)
     }
-    fun clear(){prefs.edit().clear().commit(); val k=KeyStore.getInstance("AndroidKeyStore").apply{load(null)}; if(k.containsAlias(alias))k.deleteEntry(alias)}
+    fun clear(){check(prefs.edit().clear().commit()); val k=KeyStore.getInstance("AndroidKeyStore").apply{load(null)}; if(k.containsAlias(alias))k.deleteEntry(alias)}
 }

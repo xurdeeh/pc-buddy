@@ -1,0 +1,59 @@
+# Test-only workflow. No secrets, signing, publish, package upload, or deployment.
+name: Verify PC Buddy
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - name: Checkout (no persisted credentials)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust test and local Windows build (MSVC)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'MSVC Build Tools missing' }
+          Import-Module (Join-Path $vs 'Common7/Tools/Microsoft.VisualStudio.DevShell.dll')
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=amd64 -host_arch=amd64'
+          rustup toolchain install 1.100.1 --profile minimal
+          if ($LASTEXITCODE) { throw 'Pinned Rust toolchain installation failed' }
+          ./server/release/Build-Public.ps1 -Mode Local
+      - name: Audit locked Rust dependencies
+        shell: pwsh
+        working-directory: server
+        run: |
+          $audit = Get-Command cargo-audit -ErrorAction SilentlyContinue
+          if (-not $audit -or ((& cargo audit --version) -notmatch '^cargo-audit 0\.23\.0\b')) {
+            cargo install cargo-audit --version 0.23.0 --locked --force
+            if ($LASTEXITCODE) { throw 'Pinned cargo-audit installation failed' }
+          }
+          cargo audit --file Cargo.lock
+          if ($LASTEXITCODE) { throw 'Cargo advisory audit failed' }
+      - name: Android local build, lint and tests
+        shell: pwsh
+        working-directory: android
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:JAVA_HOME = $env:JAVA_HOME_17_X64
+          if (-not $env:JAVA_HOME) { throw 'JDK 17 missing' }
+          $env:Path = "$env:JAVA_HOME\bin;$env:Path"
+          $sdk = $env:ANDROID_HOME
+          if (-not $sdk) { $sdk = $env:ANDROID_SDK_ROOT }
+          if (-not $sdk) { throw 'Android SDK missing' }
+          $env:ANDROID_HOME = $sdk
+          if (-not (Test-Path (Join-Path $sdk 'platforms/android-35/android.jar')) -or -not (Test-Path (Join-Path $sdk 'build-tools/35.0.0/aapt.exe'))) {
+            & (Join-Path $sdk 'cmdline-tools/latest/bin/sdkmanager.bat') --install 'platforms;android-35' 'build-tools;35.0.0'
+            if ($LASTEXITCODE) { throw 'Required Android SDK components unavailable' }
+          }
+          $env:POCKET_DRYRUN_EXE = (Resolve-Path '..\server\target-public\release\pocket-pc-remote.exe').Path
+          $env:POCKET_DRYRUN_LOOPBACK = '1'
+          ./gradlew.bat --no-daemon --console=plain -PpcBuddyReleaseBase=disabled :app:assembleDebug :app:testDebugUnitTest :app:lintRelease
+          if ($LASTEXITCODE) { throw 'Android build, tests or lint failed' }

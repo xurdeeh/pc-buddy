@@ -105,15 +105,15 @@ pub fn run() -> Result<String, String> {
   let req=|p:&'static str,body|send(addr,&id.cert,host,&id.token,p,body);
   check(send(addr,&id.cert,host,"","/api/status",None).await?.0==401,"missing token")?;
   check(send(addr,&id.cert,host,"deliberately-not-a-token","/api/status",None).await?.0==401,"invalid token")?;
-  let (s,v)=req("/api/status",None).await?;check(s==200&&v["ram_total_bytes"].as_u64().unwrap_or(0)>0&&v["ram_used_bytes"].as_u64().unwrap_or(0)>0&&v["apps"].as_array().is_some_and(|x|x.len()==2),"real status")?;
-  tokio::time::sleep(Duration::from_millis(2200)).await;let (s,v)=req("/api/status",None).await?;check(s==200&&v["cpu_percent"].as_f64().is_some_and(|p|(0.0..=100.0).contains(&p)),"sampled CPU utilization")?;
+  let (s,v)=req("/api/status",None).await?;check(s==200&&v["pc_name"]=="PC Buddy QA"&&v["ram_total_bytes"].as_u64().unwrap_or(0)>0&&v["ram_used_bytes"].as_u64().unwrap_or(0)>0&&v["apps"].as_array().is_some_and(|x|x.is_empty()),"fixture status")?;
+  tokio::time::sleep(Duration::from_millis(2200)).await;let (s,v)=req("/api/status",None).await?;check(s==200&&v["cpu_percent"].as_f64().is_some_and(|p|(0.0..=100.0).contains(&p)),"cached fixture utilization")?;
   check(req("/api/unknown",None).await?.0==404,"unknown route")?;
   check(req("/api/volume",Some(json!({"percent":101}))).await?.0==400,"volume range")?;
   check(req("/api/volume",Some(json!({"percent":23,"muted":true}))).await?.0==400,"ambiguous volume")?;
   check(req("/api/volume",Some(json!({"percent":23}))).await?.0==200,"dry volume")?;
   check(req("/api/volume",Some(json!({"muted":true}))).await?.0==200,"dry mute")?;
   check(req("/api/launch",Some(json!({"id":"not-allowed"}))).await?.0==400,"application allowlist")?;
-  check(req("/api/launch",Some(json!({"id":"calculator"}))).await?.0==200,"dry application")?;
+  check(req("/api/launch",Some(json!({"id":"calculator"}))).await?.0==410,"retired legacy action")?;
   for action in ["lock","shutdown"]{let (s,v)=req("/api/action/prepare",Some(json!({"action":action}))).await?;check(s==200,"prepare")?;
    let c=v["challenge"].as_str().ok_or("missing challenge")?;check(c.len()==48&&v["expires_in"]==30,"challenge schema")?;
    let f=json!({"action":action,"challenge":c});
@@ -121,11 +121,14 @@ pub fn run() -> Result<String, String> {
    check(req("/api/action/confirm",Some(f)).await?.0==409,"single-use")?;
   }
   let _=stop.send(());task.await.map_err(|_|"test worker")??;
-  Ok(format!("Pocket PC Remote {} — OK\r\nTLS 1.3, незнакомый сертификат и неверный SAN отклонены; токен обязателен. Проверены допустимые ID, формат JSON, пробные звук/приложения/подтверждение действий и повторное использование подтверждения. Никакие действия не выполнены.\r\nСистемный опрос: {}\r\nПроверка нативного окна и тестового QR завершена.\r\n",env!("CARGO_PKG_VERSION"),v))
+  Ok(format!("Pocket PC Remote {} — OK\r\nTLS 1.3, незнакомый сертификат и неверный SAN отклонены; токен обязателен. Проверены допустимые ID, формат JSON, пробное изменение звука, отказ для удалённых приложений, подтверждение действий и повторное использование подтверждения. Никакие действия не выполнены.\r\nТестовый снимок (не показания компьютера): {}\r\nПроверка нативного окна и тестового QR завершена.\r\n",env!("CARGO_PKG_VERSION"),v))
  })
 }
 
 include!("resource_benchmark.rs");
 pub fn benchmark() -> Result<String, String> {
-    resource_benchmark::measure()
+    resource_benchmark::measure(false)
+}
+pub fn benchmark_real_readonly() -> Result<String, String> {
+    resource_benchmark::measure(true)
 }

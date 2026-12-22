@@ -70,6 +70,8 @@ internal static class PCBuddyAmdReader {
             using (WindowsIdentity id = WindowsIdentity.GetCurrent()) {
                 if (!new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator)) return 12;
             }
+            // Parent attaches this process to its private kill-on-close job first.
+            if (!Console.IsInputRedirected || Console.OpenStandardInput().ReadByte()!=1) return 22;
             return Sample();
         } catch { return 22; }
     }

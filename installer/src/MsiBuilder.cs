@@ -80,7 +80,7 @@ internal static class MsiBuilder {
    Table("File","File|Component_|FileName|FileSize|Version|Language|Attributes|Sequence","s72|s72|l255|i4|S72|S20|I2|i4","File",files.ToArray());
    Table("Registry","Registry|Root|Key|Name|Value|Component_","s72|i2|l255|L255|L0|s72","Registry",Row("InstallPath","1",reg,"Path","[INSTALLDIR]","CSetup"),Row("DesktopMarker","1",reg,"Desktop","1","CDesktop"),Row("RunValue","1",mode=="test"?reg:@"Software\Microsoft\Windows\CurrentVersion\Run",mode=="test"?"TestRun":"PocketPCRemote_HomeTray","\"[#AppExe]\" --background","CRun"));
    Table("Shortcut","Shortcut|Directory_|Name|Component_|Target|Arguments|Description|Hotkey|Icon_|IconIndex|ShowCmd|WkDir","s72|s72|l128|s72|s72|S255|L255|I2|S72|I2|I2|S72","Shortcut",Row("StartLink","ProgramMenuFolder","POCKETPC|"+productName,"CSetup","[#AppExe]","","Управление компьютером с телефона","","AppIcon","0","1","INSTALLDIR"),Row("DesktopLink","DesktopFolder","POCKETPC|"+productName,"CDesktop","[#AppExe]","","Управление компьютером с телефона","","AppIcon","0","1","INSTALLDIR"));
-   Table("RemoveFile","FileKey|Component_|FileName|DirProperty|InstallMode","s72|s72|L255|s72|i2","FileKey",Row("UpdateBackups","CAppExe","PocketPCRemote.previous-*.exe","INSTALLDIR","2"),Row("UpdateRejections","CAppExe","update-rejected-*.txt","INSTALLDIR","2"));
+   // Never glob user files on uninstall. The updater removes only its own receipted backup.
    Table("Media","DiskId|LastSequence|DiskPrompt|Cabinet|VolumeLabel|Source","i2|i4|L64|S255|S32|S72","DiskId",Row("1",entries.Length.ToString(),"","#payload.cab","",""));
    Table("Icon","Name|Data","s72|v0","Name"); Stream("Icon","AppIcon",Path.Combine(working,"App.ico"));
    Stream("_Streams","payload.cab",Path.Combine(working,"payload.cab"));

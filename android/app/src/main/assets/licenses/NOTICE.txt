@@ -1,3 +1,4 @@
 Kotlin standard library, JetBrains s.r.o. and Kotlin Programming Language contributors (https://github.com/JetBrains/kotlin).
 ZXing Core, ZXing authors (https://github.com/zxing/zxing).
-Both libraries are distributed under the Apache License, Version 2.0; see Apache-2.0.txt.
+JetBrains Java Annotations 13.0, Copyright JetBrains s.r.o. (https://github.com/JetBrains/java-annotations).
+These libraries are distributed under the Apache License, Version 2.0; see Apache-2.0.txt.

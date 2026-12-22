@@ -36,10 +36,18 @@ class ProtocolTest {
     }
     private class Fake(u:URL,val result:Int,val resp:String):HttpsURLConnection(u){
         val posted=ByteArrayOutputStream()
-        override fun getResponseCode()=result;override fun getInputStream()=ByteArrayInputStream(resp.toByteArray())
+        override fun getResponseCode()=result;override fun getErrorStream()=ByteArrayInputStream(resp.toByteArray());override fun getInputStream()=ByteArrayInputStream(resp.toByteArray())
         override fun getOutputStream()=posted;override fun connect(){};override fun disconnect(){};override fun usingProxy()=false
         override fun getCipherSuite()="TLS";override fun getLocalCertificates():Array<Certificate>?=null
         override fun getServerCertificates():Array<Certificate> = emptyArray()
+    }
+    @Test fun unconfirmedCommandIsNotReplayedAndUnknownReasonsAreNotDisplayed(){
+        for(reason in listOf("action_unconfirmed","control_busy","network_changed","network_unavailable","other")){
+            var calls=0
+            val remote=RemoteApi(Pairing.parse(code(good))){u->calls++;Fake(u,503,JSONObject().put("error",reason).toString())}
+            val error=assertThrows(HttpFailure::class.java){remote.confirm("lock","a".repeat(48))}
+            assertEquals(1,calls);assertEquals(503,error.status);assertEquals(reason.takeUnless{it=="other"},error.reason)
+        }
     }
     @Test fun noRedirectAndNoAuthInUrl(){
         var single:Fake?=null;var count=0
@@ -47,6 +55,23 @@ class ProtocolTest {
         val e=runCatching{api.status()}.exceptionOrNull() as HttpFailure
         assertEquals(302,e.status);assertEquals(1,count);assertFalse(single!!.instanceFollowRedirects)
         assertEquals(good+"/api/status",single!!.url.toString());assertEquals("Bearer "+"b".repeat(64),single!!.getRequestProperty("Authorization"))
+    }
+    @Test fun downloadUsesLimitsOfTheNetworkThatOpensTheConnection(){
+        // Default may be VPN/mobile, while the paired HTTPS socket is bound to home Wi-Fi.
+        val expected=UpdateInfo("1.2.4",7,"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",3)
+        for((defaultFree,wifiFree) in listOf(true to false,false to true,true to null)){
+            val costs=mapOf("default" to defaultFree,"pairedWifi" to wifiFree)
+            val checked=mutableListOf<String>();val opened=mutableListOf<String>()
+            val api=RemoteApi(Pairing.parse(code(good)),BoundRoute{url,consent->
+                onSelectedLan({"pairedWifi"},{net->checked+=net;costs[net]},consent){net->opened+=net;Fake(url,200,"abc")}
+            })
+            val dest=java.io.File.createTempFile("bound-wifi-fixture",".apk")
+            try{
+                if(wifiFree==true){api.downloadUpdate(expected,dest);assertEquals("abc",dest.readText())}
+                else {assertThrows(GlobalRelease.MeteredDownloadDeferred::class.java){api.downloadUpdate(expected,dest)};assertTrue(opened.isEmpty());api.downloadUpdate(expected,dest,true)}
+                assertEquals(listOf("pairedWifi"),opened);assertTrue(checked.isNotEmpty());assertTrue(checked.all{it=="pairedWifi"})
+            }finally{dest.delete()}
+        }
     }
     @Test fun updateUsesFixedAuthenticatedPathsAndVerifiesEveryByte(){
         val endpoints=mutableListOf<Fake>();val digest="ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
@@ -59,7 +84,7 @@ class ProtocolTest {
     }
     @Test fun postsOnlyExplicitSafeOperation(){
         val calls=mutableListOf<Fake>();val api=RemoteApi(Pairing.parse(code(good))){u-> Fake(u,200,JSONObject().put("ok",true).put("challenge","c".repeat(48)).toString()).also{calls+=it} }
-        assertTrue(runCatching{api.launch("../anything")}.isFailure);assertTrue(calls.isEmpty())
+        assertTrue(runCatching{api.prepare("unsupported")}.isFailure);assertTrue(calls.isEmpty())
         val challenge=api.prepare("lock");assertEquals(1,calls.size);assertEquals("/api/action/prepare",calls[0].url.path)
         api.confirm("lock",challenge);assertEquals(2,calls.size);assertEquals("/api/action/confirm",calls[1].url.path)
         api.volume(73);val posted=JSONObject(calls.last().posted.toString("UTF-8"));assertEquals(73,posted.getInt("percent"));assertEquals(1,posted.length())
@@ -82,7 +107,7 @@ class ProtocolTest {
             }
             val api=RemoteApi(p,open)
             val j=api.status()
-            assertTrue(j.getBoolean("ok"));assertTrue(j.getString("pc_name").isNotBlank());assertTrue(j.has("cpu_percent"));assertTrue(j.has("gpu_percent"));assertTrue(j.has("apps"))
+            assertTrue(j.getBoolean("ok"));assertTrue(j.getString("pc_name").isNotBlank());assertTrue(j.has("cpu_percent"));assertTrue(j.has("gpu_percent"))
             if(j.optString("server_version").let{it.startsWith("1.1")||it.startsWith("1.2")}){
                 assertTrue(j.has("wake_mac"));assertTrue(j.has("wake_broadcast"))
                 if(!j.isNull("wake_mac")){

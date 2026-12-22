@@ -1,15 +1,15 @@
 #![windows_subsystem = "windows"]
 mod api;
-mod release;
-mod update_watch;
 mod diagnostics;
 mod identity;
 mod instance;
 mod lan;
 mod pair_ui;
 mod pc;
+mod release;
 mod server;
 mod startup;
+mod update_watch;
 use std::{
     io::Write,
     net::{Ipv4Addr, TcpListener},
@@ -38,7 +38,7 @@ fn testmode() -> Result<(), String> {
     if unsafe { GetFileType(GetStdHandle(-11i32 as u32)) } != 3 {
         return Err("Интеграционный тест требует перенаправленный канал stdout.".into());
     }
-    let lan = lan::discover()?;
+    let lan = lan::Lan::fixture();
     let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .map_err(|_| "Не удалось запустить временный тестовый порт.")?;
     let port = socket
@@ -65,6 +65,7 @@ fn testmode() -> Result<(), String> {
     })
 }
 fn normal(reset: bool, background: bool) -> Result<(), String> {
+    instance::require_standard_token()?;
     let Some(_instance) = instance::acquire()? else {
         if reset {
             return Err(
@@ -76,53 +77,21 @@ fn normal(reset: bool, background: bool) -> Result<(), String> {
         }
         return Ok(());
     };
-    // A login startup can precede DHCP. Sleep between limited retries, never poll in normal idle mode.
-    let mut discovered = lan::discover();
-    if background {
-        for _ in 0..15 {
-            if discovered.is_ok() {
-                break;
-            }
-            std::thread::sleep(Duration::from_secs(2));
-            discovered = lan::discover();
-        }
-    }
-    let lan = discovered?;
-    // Binding before credential rotation ensures another running instance keeps its existing pair.
-    let socket = TcpListener::bind((lan.ip, server::PORT)).map_err(|_| {
-        format!(
-            "Не удалось занять {}:{}. Если пульт уже работает, выбери «Выйти» в меню его значка в трее.",
-            lan.ip,
-            server::PORT
-        )
-    })?;
-    let id = identity::load_or_create(lan.ip, reset)?;
-    let tls = server::tls(&id)?;
-    let state = api::Api::with_wake(&id.token, api::Mode::Real, lan.wake());
-    let pairing = id.pairing_wake(lan.ip, server::PORT, lan.wake());
-    let address = format!("https://{}:{}", lan.ip, server::PORT);
-    drop(id);
     let stop = Arc::new(AtomicBool::new(false));
+    let net = server::NetworkView::new();
+    let mirror = net.clone();
     let (quit, network_stop) = tokio::sync::oneshot::channel();
     let runtime = server::runtime()?;
     let t = std::thread::Builder::new()
         .name("local-https".into())
         .spawn(move || {
-            runtime.block_on(server::serve(
-                socket,
-                server::Origin::Home(lan),
-                tls,
-                state,
-                network_stop,
-            ))
+            let result = runtime.block_on(server::supervise(mirror, reset, network_stop));
+            runtime.shutdown_timeout(Duration::from_secs(2));
+            result
         })
         .map_err(|_| "Сетевой поток недоступен.")?;
     update_watch::start();
-    let ui = if background {
-        pair_ui::run_hidden(&pairing, &address, stop)
-    } else {
-        pair_ui::run(&pairing, &address, stop)
-    };
+    let ui = pair_ui::run_network(net, background, stop);
     let _ = quit.send(());
     let net = t
         .join()
@@ -132,20 +101,27 @@ fn normal(reset: bool, background: bool) -> Result<(), String> {
 fn run() -> Result<(), String> {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     match args.as_slice() {
-        [x] if x == "--update-version" => { println!("{}", env!("CARGO_PKG_VERSION")); Ok(()) },
+        [x] if x == "--update-version" => {
+            println!("{}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
         [x] if x == "--gpu-worker" => pc::gpu_worker(),
         [] => normal(false, false),
         [x] if x == "--background" => normal(false, true),
         [x] if x == "--reset-pairing" => normal(true, false),
         [x] if x == "--integration-dry-run" => testmode(),
         [x, out] if x == "--design-preview" => pair_ui::preview(std::path::Path::new(out)),
-        [x, out] if x == "--self-test" || x == "--resource-test" => {
+        [x, out]
+            if x == "--self-test" || x == "--resource-test" || x == "--benchmark-real-readonly" =>
+        {
             let mut f = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(out)
                 .map_err(|_| "Для теста укажи новый файл отчёта.")?;
-            let test = if x == "--resource-test" {
+            let test = if x == "--benchmark-real-readonly" {
+                diagnostics::benchmark_real_readonly()
+            } else if x == "--resource-test" {
                 diagnostics::benchmark()
             } else {
                 diagnostics::run()
