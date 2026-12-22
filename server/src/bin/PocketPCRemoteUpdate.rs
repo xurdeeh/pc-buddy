@@ -140,6 +140,9 @@ fn apply(pid: u32, expected_version: &str, expected_hash: &str) -> Result<()> {
         return Ok(());
     }
     let d = release::app_dir()?;
+    if release::is_protected_runtime(&d) {
+        return Err("full_installer_required".into());
+    }
     let _parents = release::pin_update_path(&d, &["PocketPCRemoteUpdate.exe"])?;
     let checked = release::pin_update_path(&d, &["PocketPCRemote.exe"])?;
     let target = d.join("PocketPCRemote.exe");

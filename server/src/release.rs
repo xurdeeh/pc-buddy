@@ -151,6 +151,23 @@ pub fn app_dir() -> Result<PathBuf> {
     checked_dir(&d)?;
     Ok(d)
 }
+pub fn protected_runtime_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .map(|p| p.join("PCBuddyRuntime"))
+}
+pub fn is_protected_runtime(dir: &Path) -> bool {
+    let Some(expected) = protected_runtime_dir() else {
+        return false;
+    };
+    let (Ok(dir), Ok(expected)) = (dir.canonicalize(), expected.canonicalize()) else {
+        return false;
+    };
+    dir.as_os_str()
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&expected.as_os_str().to_string_lossy())
+}
 pub fn manifest_at(root: &Path) -> Result<Manifest> {
     let pointer = root.join("latest.json");
     if fs::symlink_metadata(&pointer).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {

@@ -57,6 +57,10 @@ if($hasSensor){
  if((Get-FileHash -LiteralPath $sensorCopy -Algorithm SHA256).Hash -ne $SensorSha256){throw 'Sensor bootstrap hash mismatch'}
 }
 Add-Type -AssemblyName System.IO.Compression.FileSystem
+# Compress the authenticated application for read-only native network discovery before MSI.
+$probe=Join-Path $work 'NetworkProbe.gz'
+$input=[IO.File]::OpenRead((Join-Path $work 'PocketPCRemote.exe'))
+try{$raw=[IO.File]::Open($probe,'CreateNew');try{$gzip=[IO.Compression.GZipStream]::new($raw,[IO.Compression.CompressionMode]::Compress,$true);try{$input.CopyTo($gzip)}finally{$gzip.Dispose()}}finally{$raw.Dispose()}}finally{$input.Dispose()}
 if(!$LicensesDir){$LicensesDir=Join-Path $root 'server\licenses'}
 $LicensesDir=(Resolve-Path -LiteralPath $LicensesDir).Path
 if($PublicRelease -and $hasSensor -and !(Test-Path -LiteralPath (Join-Path $LicensesDir 'hardware-readers') -PathType Container)){throw 'Public sensor release needs audited hardware-readers notices.'}
@@ -75,7 +79,7 @@ $ProductName для Windows · $Version
 
 Основная программа работает без администратора. В Windows Параметры → Приложения → Установленные приложения выберите $ProductName для удаления. Личные настройки и измеритель температуры останутся.
 
-Установщик позволяет необязательно добавить узкое правило для телефона (отдельный запрос UAC). Только текущий физический интерфейс, локальный IPv4 и его подсеть, порт TCP 47823 и установленный PocketPCRemote.exe; никакой настройки маршрутизатора. В общедоступном профиле мастер не создаёт и не изменяет правил, даже если осталось прежнее разрешение. Используйте доверенную частную домашнюю сеть. При смене DHCP повторно запустите полный мастер и подтвердите обновление только собственного узкого правила. Если настройка отклонена, существующие правила не меняются. Если родительскую папку могут заменить другие пользователи, мастер отдельно предупреждает: правило привязано к пути EXE, а не к его хешу; после установки другой файл по этому пути может унаследовать разрешение. Рекомендуется личная папка. В общей папке для обновления используйте полный установщик. После удаления приложения либо смены папки удалите его прежнее правило при наличии: Win+R → wf.msc → Правила для входящих подключений → «PC Buddy: домашняя сеть (установленная версия)», предварительно проверьте во вкладке Программы и службы старый полный путь. Не удаляйте правила для действующих установок. Автоматического удаления общесистемных правил при удалении программы без прав администратора нет.
+Установщик позволяет необязательно добавить узкое правило для телефона (отдельный запрос UAC). Только текущий физический интерфейс, локальный IPv4 и его подсеть, порт TCP 47823 и установленный PocketPCRemote.exe; никакой настройки маршрутизатора. Общедоступный профиль по умолчанию закрыт. В доверенной домашней Ethernet-сети можно выбрать отдельный флажок для показанной сети (в том числе если пользователь выбрал общую родительскую папку). Только после UAC и проверки точного правила приложение запоминает эту сеть. В другой сети доступ не откроется; после смены адреса настройте его снова. Чтобы отозвать доверие, запустите PocketPCRemote.exe --revoke-public-home и удалите соответствующее входящее правило группы PC Buddy Public Ethernet через wf.msc. При смене DHCP повторно запустите полный мастер и подтвердите обновление только собственного узкого правила. Если настройка отклонена, существующие правила не меняются. Если родительскую папку могут заменить другие пользователи, выбранная папка сохраняется, а рабочая копия размещается в защищённой личной папке LocalAppData\PCBuddyRuntime. Ярлыки, автозапуск и новое сетевое правило используют защищённую копию. Для такой установки используйте полный установщик для обновления обеих копий. Не запускайте непроверенные файлы из общей папки. После удаления приложения либо смены папки удалите его прежнее правило при наличии: Win+R → wf.msc → Правила для входящих подключений → «PC Buddy: домашняя сеть (установленная версия)», предварительно проверьте во вкладке Программы и службы старый полный путь. Не удаляйте правила для действующих установок. Автоматического удаления общесистемных правил при удалении программы без прав администратора нет.
 
 Канал обновлений проверяет подпись выпуска. Если адрес не был встроен при сборке, разработчик указывает HTTPS-адрес публичного канала одной строкой в update-channel.txt рядом с приложением. При отсутствии адреса и подписанного релиза загрузка не производится. Следующий пакет появится после публикации подписанного релиза. Параметры публичного канала описаны в документации к обновлениям. Для обновления телефона с компьютера используйте ранее сопряжённое защищённое соединение.
 "@
@@ -101,6 +105,8 @@ $ddf=@"
 "PocketPCRemoteUpdate.exe" UpdateExe
 "ThirdParty-Licenses.zip" Notices
 "Readme.txt" Guide
+"PocketPCRemote.exe" RuntimeExe
+"PocketPCRemoteUpdate.exe" RuntimeUpdate
 "@
 [IO.File]::WriteAllText((Join-Path $work 'payload.ddf'),$ddf,[Text.Encoding]::ASCII)
 Push-Location $work
@@ -131,7 +137,7 @@ if($PublicRelease){$name=($ProductName -replace '\s+','-')+'-Setup-'+$Version+'-
 if($TestFixture){$name+='-QA'}
 $out=Join-Path $work ($name+'.exe')
 $xml=[IO.File]::ReadAllText((Join-Path $src 'app.manifest'));SaveUtf8 (Join-Path $work 'app.manifest') ($xml.Replace('VERSION_PLACEHOLDER',($Version+'.0')))
-$compilerArgs=@('/nologo','/optimize+','/platform:x64','/target:winexe','/reference:System.Windows.Forms.dll','/reference:System.Drawing.dll',"/win32icon:$localIcon","/win32manifest:$work\app.manifest","/out:$out","/resource:$work\Payload.msi,Payload.msi","/resource:$src\Firewall.ps1,Firewall.ps1","$work\Brand.cs","$src\Setup.cs","$src\Safety.cs")
+$compilerArgs=@('/nologo','/optimize+','/platform:x64','/target:winexe','/reference:System.Windows.Forms.dll','/reference:System.Drawing.dll',"/win32icon:$localIcon","/win32manifest:$work\app.manifest","/out:$out","/resource:$work\Payload.msi,Payload.msi","/resource:$work\NetworkProbe.gz,NetworkProbe.gz","/resource:$src\Firewall.ps1,Firewall.ps1","/resource:$src\FirewallPins.ps1,FirewallPins.ps1","/resource:$src\PublicNetwork.ps1,PublicNetwork.ps1","/resource:$src\PublicFirewall.ps1,PublicFirewall.ps1","/resource:$src\PublicFirewallEntry.ps1,PublicFirewallEntry.ps1","$work\Brand.cs","$src\Setup.cs","$src\Safety.cs")
 if($hasSensor){$compilerArgs+=@('/define:SENSOR_ADDON',"/resource:$sensorCopy,SensorSetup.exe","$src\SensorAddon.cs")}
 Run $csc $compilerArgs
 if(!$TestFixture){

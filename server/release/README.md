@@ -21,14 +21,14 @@
 $previousFeed = '<каталог предыдущего проверенного signed feed>'
 $buildTools = Join-Path $env:ANDROID_HOME 'build-tools\35.0.0'
 $releaseArgs = @{
- Version = '1.2.4'; AndroidVersionCode = 7
+ Version = '1.2.5'; AndroidVersionCode = 8
  WindowsExe = '.\target-public\release\pocket-pc-remote.exe'
  Updater = '.\target-public\release\PocketPCRemoteUpdate.exe'
- AndroidApk = '..\dist\PC-Buddy-Android-1.2.4.apk'
- Setup = '..\dist\PC-Buddy-Setup-1.2.4-x64.exe'
+ AndroidApk = '..\dist\PC-Buddy-Android-1.2.5.apk'
+ Setup = '..\dist\PC-Buddy-Setup-1.2.5-x64.exe'
  Sensor = '..\sensor-helper\dist\PC-Buddy-Sensor-Setup.exe'
  AndroidBuildTools = $buildTools; Feed = '..\dist\public-feed'
- PreviousFeed = $previousFeed; MinimumHelperVersion = '1.2.4'; RequireFullInstaller = $true
+ PreviousFeed = $previousFeed; MinimumHelperVersion = '1.2.5'; RequireFullInstaller = $true
 }
 # Проверка без открытия production key.
 .\release\Publish-Release.ps1 @releaseArgs -ValidateOnly

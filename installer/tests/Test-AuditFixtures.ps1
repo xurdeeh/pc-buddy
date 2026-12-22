@@ -1,4 +1,4 @@
-﻿# Run only against the private QA family emitted by Build-Installer -TestFixture.
+# Run only against the private QA family emitted by Build-Installer -TestFixture.
 [CmdletBinding()]param([Parameter(Mandatory)][string]$Stage)
 $ErrorActionPreference='Stop'
 $Stage=(Resolve-Path -LiteralPath $Stage).Path
@@ -10,27 +10,23 @@ $wizard=$asm.GetType('Wizard');$version=$brand.GetField('Version',$private[0]).G
 $tmp=Join-Path $Stage ('regression-'+[guid]::NewGuid().ToString('N'));[void][IO.Directory]::CreateDirectory($tmp)
 function Test($ok,[string]$name){if(!$ok){throw ("FAIL: "+$name)};Write-Output ("PASS: "+$name)}
 function Call([string]$method,[object[]]$argv){for($i=0;$i -lt $argv.Length;$i++){$argv[$i]=$argv[$i].PSObject.BaseObject};return $wizard.GetMethod($method,$private[0]).Invoke($null,$argv)}
-# Exercise the exact pre-MSI decision used by the Install button. No network or registry calls.
-Add-Type -AssemblyName System.Windows.Forms
-$mustNotPrompt=[Func[string,bool]]{param($text) throw 'Unexpected shared-path prompt'}
-$accept=[Func[string,bool]]{param($text) $script:installQuestion=$text;return $true}
-$decline=[Func[string,bool]]{param($text) return $false}
-$noNetworkPrompt=[Func[string,System.Windows.Forms.DialogResult]]{param($text) throw 'Unexpected network prompt'}
-$skipNetwork=[Func[string,System.Windows.Forms.DialogResult]]{param($text) $script:networkQuestion=$text;return [System.Windows.Forms.DialogResult]::No}
-$cancelNetwork=[Func[string,System.Windows.Forms.DialogResult]]{param($text) return [System.Windows.Forms.DialogResult]::Cancel}
-$folder='B:\program\PC Buddy';$risk='B:\program'
-Test ((Call 'ChooseInstall' @($folder,'',$true,$mustNotPrompt,$noNetworkPrompt)).ToString() -ceq 'InstallWithRule') 'personal path, network selected: unchanged setup path'
-Test ((Call 'ChooseInstall' @($folder,'',$false,$mustNotPrompt,$noNetworkPrompt)).ToString() -ceq 'Install') 'personal path, network off: no firewall action'
-Test ((Call 'ChooseInstall' @($folder,$risk,$true,$decline,$noNetworkPrompt)).ToString() -ceq 'Back') 'declining shared path: back before LAN prompt, MSI or UAC'
-Test ((Call 'ChooseInstall' @($folder,$risk,$true,$accept,$skipNetwork)).ToString() -ceq 'InstallWithoutRequestedRule') 'shared path, no new LAN permission: still install in selected folder'
-Test ($script:installQuestion.Contains($folder) -and $script:installQuestion.Contains($risk)) 'location warning identifies actual destination and replaceable ancestor'
-Test ($script:networkQuestion.Contains(([IO.Path]::Combine($folder,'PocketPCRemote.exe'))) -and $script:networkQuestion -match '(подмен|замен)') 'separate network warning identifies exact EXE and replacement risk'
-Test ((Call 'ChooseInstall' @($folder,$risk,$true,$accept,$cancelNetwork)).ToString() -ceq 'Back') 'cancel at network prompt: back before MSI or UAC'
-$acceptNetwork=[Func[string,System.Windows.Forms.DialogResult]]{param($text) $script:networkQuestion=$text;return [System.Windows.Forms.DialogResult]::Yes}
-Test ((Call 'ChooseInstall' @($folder,$risk,$true,$accept,$acceptNetwork)).ToString() -ceq 'InstallWithRule') 'explicit yes at separate shared-path network prompt selects narrow-rule plan (no network calls performed)'
+# Exercise the exact runtime-selection decision used by the Install button. No firewall or registry writes.
+$folder='D:\SharedApps\PC Buddy';$risk='D:\SharedApps'
+$runtime=Call 'ProtectedRuntimePath' @()
+Test ((Call 'SelectRuntimeDirectory' @($folder,'','')) -eq $folder) 'personal path runs in selected folder'
+Test ((Call 'SelectRuntimeDirectory' @($folder,$risk,'')) -eq $runtime) 'shared path uses protected runtime instead of a shared firewall target'
+Test ((Call 'SelectRuntimeDirectory' @($folder,'',$runtime)) -eq $runtime) 'previous runtime stays fixed after folder ACL improves'
+Test ((Call 'SelectRuntimeDirectory' @($folder,$risk,'D:\Other')) -eq $runtime) 'untrusted runtime hint cannot redirect to an arbitrary executable'
+$blocked=$false;try{$null=Call 'SelectRuntimeDirectory' @($runtime,'','')}catch{$blocked=$true};Test $blocked 'cannot select runtime itself as installation folder'
 $blocked=$false;try{$null=Call 'Firewall' @($folder)}catch{$blocked=$_.Exception.ToString().Contains('QA setup cannot change firewall rules')};Test $blocked 'test fixture cannot invoke elevated firewall operation'
-Test ((Call 'ChooseInstall' @($folder,$risk,$false,$accept,$noNetworkPrompt)).ToString() -ceq 'Install') 'shared path, network off, accept: ordinary install without network prompt'
-Test ((Call 'ChooseInstall' @($folder,$risk,$false,$decline,$noNetworkPrompt)).ToString() -ceq 'Back') 'shared path, network off, decline: no install'
+$dirs=Get-Content (Join-Path $Stage 'Directory.idt') -Raw
+$components=Get-Content (Join-Path $Stage 'Component.idt') -Raw
+$fc=Get-Content (Join-Path $Stage 'FeatureComponents.idt') -Raw
+$registry=Get-Content (Join-Path $Stage 'Registry.idt') -Raw
+$links=Get-Content (Join-Path $Stage 'Shortcut.idt') -Raw
+Test ($dirs.Contains("RUNTIMEDIR") -and $components -match 'CRuntimeExe\s+\{[^}]+\}\s+RUNTIMEDIR' -and $components -match 'CRuntimeUpdate\s+\{[^}]+\}\s+RUNTIMEDIR') 'runtime components have separate MSI directory'
+Test ($fc -match 'ProtectedRuntime\s+CRuntimeExe' -and $fc -match 'ProtectedRuntime\s+CRuntimeUpdate') 'protected executable and helper are managed by optional MSI feature'
+Test ($registry.Contains('[RUNTIMEDIR]PocketPCRemote.exe') -and $registry.Contains('[RUNTIMEDIR]') -and $links.Contains('[RUNTIMEDIR]PocketPCRemote.exe')) 'start menu, desktop and Run target the protected runtime, not the shared copy'
 Test ((Call 'MsiResult' @(0)) -eq 0) 'MSI success classified'
 Test ((Call 'MsiResult' @(3010)) -eq 3010) 'MSI reboot classified separately'
 $rejected=$false;try{$null=Call 'MsiResult' @(1603)}catch{$rejected=$_.Exception.ToString().Contains('1603')};Test $rejected 'MSI failure remains failure'
@@ -38,7 +34,7 @@ $null=Call 'VerifyInstalled' @($Stage);Test $true 'installed-file versions agree
 $rejected=$false;try{$null=Call 'VerifyInstalled' @($tmp)}catch{$rejected=$true};Test $rejected 'missing installed files fail the post-MSI check'
 Test ((Call 'ReconcilePrior' @($tmp,'')) -eq $tmp) 'missing HKCU hint: authoritative MSI component directory retained'
 $bad=$false;try{$null=Call 'ReconcilePrior' @($tmp,$stage)}catch{$bad=$true};Test $bad 'conflicting registered paths fail closed'
-Test ((Call 'RepairFlags' @(5)).Contains('REINSTALL=Core REINSTALLMODE=vamus')) 'same MSI ProductCode forces recache and reinstall of Core'
+Test ((Call 'RepairFlags' @(5)).Contains('REINSTALL=ALL REINSTALLMODE=vamus')) 'same MSI ProductCode forces recache and reinstall of selected installed features'
 Test ((Call 'RepairFlags' @(-1)) -eq '') 'new MSI ProductCode does not force reinstall'
 foreach($n in @('PocketPCRemote.exe','PocketPCRemoteUpdate.exe')){[IO.File]::Copy((Join-Path $Stage $n),(Join-Path $tmp $n))}
 $changed=Join-Path $tmp 'PocketPCRemote.exe';$stream=[IO.File]::Open($changed,'Append','Write','None');try{$stream.WriteByte(42)}finally{$stream.Dispose()}
@@ -66,6 +62,7 @@ Test (([Diagnostics.FileVersionInfo]::GetVersionInfo($qa[0].FullName)).FileVersi
 Test ($xml.assembly.assemblyIdentity.version -eq ($version+'.0')) 'embedded manifest source matches PE version'
 Test ((Get-Content (Join-Path $Stage 'Property.idt') -Raw).Contains("ProductVersion"+[char]9+$version)) 'MSI package version matches build'
 Test (!(Test-Path (Join-Path $Stage 'RemoveFile.idt'))) 'no wildcard MSI RemoveFile records'
+. (Join-Path $PSScriptRoot '..\src\FirewallPins.ps1')
 $fw=Join-Path $PSScriptRoot '..\src\Firewall.ps1';$target=Join-Path $Stage 'PocketPCRemote.exe'
 $ExpectedSha256=(Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash
 # Mock every networking command and prevent fallback to automatic module imports.

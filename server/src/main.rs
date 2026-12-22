@@ -7,6 +7,7 @@ mod lan;
 mod pair_ui;
 mod pc;
 mod release;
+mod runtime_location;
 mod server;
 mod startup;
 mod update_watch;
@@ -66,6 +67,9 @@ fn testmode() -> Result<(), String> {
 }
 fn normal(reset: bool, background: bool) -> Result<(), String> {
     instance::require_standard_token()?;
+    if runtime_location::forward(reset, background)? {
+        return Ok(());
+    }
     let Some(_instance) = instance::acquire()? else {
         if reset {
             return Err(
@@ -103,6 +107,30 @@ fn run() -> Result<(), String> {
         [x] if x == "--update-version" => {
             println!("{}", env!("CARGO_PKG_VERSION"));
             Ok(())
+        }
+        [x] if x == "--inspect-public-home" => {
+            instance::require_standard_token()?;
+            let lan = lan::inspect_public_home().map_err(lan::DiscoveryError::note)?;
+            let scope = lan
+                .scope_key()
+                .ok_or("Не удалось определить границы домашней сети.")?;
+            writeln!(std::io::stdout().lock(), "{scope} {}", lan.ip)
+                .map_err(|_| "Не удалось передать сведения установщику.".into())
+        }
+        [x, scope, addr] if x == "--authorize-public-home" => {
+            instance::require_standard_token()?;
+            let scope = scope
+                .to_str()
+                .ok_or("Некорректная область домашней сети.")?;
+            let ip = addr
+                .to_str()
+                .and_then(|s| s.parse::<Ipv4Addr>().ok())
+                .ok_or("Некорректный адрес ПК.")?;
+            identity::authorize_public(scope, ip)
+        }
+        [x] if x == "--revoke-public-home" => {
+            instance::require_standard_token()?;
+            identity::revoke_public()
         }
         [x] if x == "--gpu-worker" => pc::gpu_worker(),
         [] => normal(false, false),

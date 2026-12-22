@@ -8,6 +8,12 @@ use windows_sys::Win32::Networking::WinSock::{
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Category {
+    Private,
+    Public,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Lan {
     pub ip: Ipv4Addr,
     pub prefix: u8,
@@ -15,6 +21,7 @@ pub struct Lan {
     pub profile: u128,
     pub adapter: u128,
     gateway: Ipv4Addr,
+    category: Category,
 }
 #[derive(Clone, Debug)]
 pub struct Wake {
@@ -34,6 +41,16 @@ fn private_block(ip: Ipv4Addr) -> Option<u8> {
     }
 }
 impl Lan {
+    pub fn is_public(self) -> bool {
+        self.category == Category::Public
+    }
+    #[cfg(test)]
+    pub(crate) fn public_fixture(self) -> Self {
+        Self {
+            category: Category::Public,
+            ..self
+        }
+    }
     pub fn same_home(self, other: Self) -> bool {
         self.profile != 0
             && self.adapter != 0
@@ -76,6 +93,7 @@ impl Lan {
             adapter,
             profile,
             gateway,
+            category: Category::Private,
             ip: host.into(),
             prefix: prefix.parse().ok()?,
             ethernet_mac: None,
@@ -87,6 +105,7 @@ impl Lan {
             ip: Ipv4Addr::new(192, 168, 250, 10),
             prefix: 24,
             ethernet_mac: None,
+            category: Category::Private,
             profile: 0,
             adapter: 0,
             gateway: Ipv4Addr::new(192, 168, 250, 1),
@@ -227,6 +246,35 @@ pub fn discover() -> Result<Lan, String> {
     classify().map_err(DiscoveryError::note)
 }
 pub fn classify() -> Result<Lan, DiscoveryError> {
+    let lan = observe()?;
+    if lan.is_public() {
+        crate::identity::require_public_consent(lan)?;
+    }
+    Ok(lan)
+}
+
+/// For the local setup helper only. A candidate is *not* permission to open a socket.
+pub fn inspect_public_home() -> Result<Lan, DiscoveryError> {
+    let lan = observe()?;
+    if !lan.is_public() {
+        return Err(DiscoveryError::Waiting("Эта сеть не общедоступная."));
+    }
+    crate::identity::before_bind(lan, false)?;
+    Ok(lan)
+}
+
+// Keep runtime eligibility equal to the installer's deliberately narrow Public rule.
+// A direct CLI invocation must not authorize public Wi-Fi or a broader subnet.
+fn validate_public_candidate(lan: Lan) -> Result<Lan, DiscoveryError> {
+    if lan.is_public() && (lan.ethernet_mac.is_none() || !(16..=30).contains(&lan.prefix)) {
+        return Err(DiscoveryError::Waiting(
+            "Для общедоступной сети требуется физический Ethernet и локальная подсеть /16–/30.",
+        ));
+    }
+    Ok(lan)
+}
+
+fn observe() -> Result<Lan, DiscoveryError> {
     const FLAGS: u32 = GAA_FLAG_INCLUDE_GATEWAYS
         | GAA_FLAG_SKIP_ANYCAST
         | GAA_FLAG_SKIP_MULTICAST
@@ -298,6 +346,7 @@ pub fn classify() -> Result<Lan, DiscoveryError> {
                 let Some(ip) = ipv4(&e.Address) else { continue };
                 let lan = Lan {
                     ip,
+                    category: Category::Private, // placeholder until NLM classifies this candidate
                     prefix: e.OnLinkPrefixLength,
                     profile: 0,
                     adapter: 0,
@@ -317,8 +366,8 @@ pub fn classify() -> Result<Lan, DiscoveryError> {
         let mut it = candidates.into_iter();
         return match(it.next(),it.next()){
             (Some((iface,ip,prefix,ethernet_mac,gateway)),None)=>{
-                let (adapter,profile) = private_profile(iface).ok_or_else(||DiscoveryError::failure("Windows не смогла подтвердить профиль сети (NLM). Доступ закрыт, проверка будет повторена."))??;
-                Ok(Lan{ip,prefix,ethernet_mac,gateway,adapter,profile})
+                let (adapter,profile,category) = network_profile(iface).ok_or_else(||DiscoveryError::failure("Windows не смогла подтвердить профиль сети (NLM). Доступ закрыт, проверка будет повторена."))??;
+                validate_public_candidate(Lan{ip,prefix,ethernet_mac,gateway,adapter,profile,category})
             },
             (None,_)=>Err(DiscoveryError::Waiting("Не найдена активная физическая Ethernet/Wi-Fi сеть с частным IPv4 и шлюзом в той же подсети.")),
             _=>Err(DiscoveryError::Waiting("Есть несколько подходящих физических IPv4-интерфейсов или адресов. Оставьте одну домашнюю сеть.")),
@@ -330,7 +379,8 @@ pub fn classify() -> Result<Lan, DiscoveryError> {
 }
 // Network List Manager (netlistmgr.h): identify the actual Windows profile attached
 // to this adapter. Private IPv4 addresses also occur in public Wi-Fi and are not trust.
-fn private_profile(index: u32) -> Option<Result<(u128, u128), DiscoveryError>> {
+type NetworkProfile = (u128, u128, Category);
+fn network_profile(index: u32) -> Option<Result<NetworkProfile, DiscoveryError>> {
     use windows_sys::core::GUID;
     type H = *mut std::ffi::c_void;
     #[link(name = "ole32")]
@@ -428,33 +478,36 @@ fn private_profile(index: u32) -> Option<Result<(u128, u128), DiscoveryError>> {
                 std::mem::transmute(net.slot(18));
             let mut cat = 0;
             let cat = (category(net.0, &mut cat) >= 0).then_some(cat);
-            if let Err(e) = category_policy(cat) {
-                return Some(Err(e));
-            }
-            matched = Some(private_match(matched, adapter, net.guid(11)?, cat)?);
+            let category = match decode_category(cat) {
+                Ok(value) => value,
+                Err(e) => return Some(Err(e)),
+            };
+            matched = Some(match_profile(matched, adapter, net.guid(11)?, category)?);
         }
         None
     }
 }
 
-fn category_policy(value: Option<i32>) -> Result<(), DiscoveryError> {
-    match value{
-        Some(1)=>Ok(()),
-        Some(0|2)=>Err(DiscoveryError::Waiting("В Windows нужен профиль «Частная» для домашнего Ethernet/Wi-Fi. Публичные и доменные сети не обслуживаются.")),
-        _=>Err(DiscoveryError::failure("Windows не смогла классифицировать профиль адаптера.")),
+fn decode_category(value: Option<i32>) -> Result<Category, DiscoveryError> {
+    match value {
+        Some(1) => Ok(Category::Private),
+        Some(0) => Ok(Category::Public),
+        Some(2) => Err(DiscoveryError::Waiting(
+            "Подключение телефона в доменной сети не разрешено.",
+        )),
+        _ => Err(DiscoveryError::failure(
+            "Windows не смогла классифицировать профиль адаптера.",
+        )),
     }
 }
-fn private_match(
-    matched: Option<(u128, u128)>,
+fn match_profile(
+    matched: Option<NetworkProfile>,
     adapter: u128,
     profile: u128,
-    category: Option<i32>,
-) -> Option<(u128, u128)> {
-    (category == Some(1)
-        && adapter != 0
-        && profile != 0
-        && matched.is_none_or(|v| v == (adapter, profile)))
-    .then_some((adapter, profile))
+    category: Category,
+) -> Option<NetworkProfile> {
+    let candidate = (adapter, profile, category);
+    (adapter != 0 && profile != 0 && matched.is_none_or(|v| v == candidate)).then_some(candidate)
 }
 
 static CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
@@ -525,21 +578,30 @@ mod tests {
     }
     #[test]
     fn private_profile_and_dhcp_scope_do_not_widen_trust() {
-        assert!(category_policy(Some(1)).is_ok());
-        for v in [Some(0), Some(2)] {
-            assert!(category_policy(v).unwrap_err().waiting())
+        assert_eq!(decode_category(Some(1)).unwrap(), Category::Private);
+        assert_eq!(decode_category(Some(0)).unwrap(), Category::Public);
+        assert!(decode_category(Some(2)).unwrap_err().waiting());
+        for v in [None, Some(255), Some(-1)] {
+            assert!(!decode_category(v).unwrap_err().waiting());
         }
-        for v in [None, Some(255)] {
-            assert!(!category_policy(v).unwrap_err().waiting())
-        }
-        assert_eq!(private_match(None, 1, 2, Some(1)), Some((1, 2)));
-        for unknown in [None, Some(0), Some(2), Some(-1)] {
-            assert!(private_match(None, 1, 2, unknown).is_none())
-        }
-        assert!(private_match(Some((1, 2)), 1, 3, Some(1)).is_none());
+        let private = match_profile(None, 1, 2, Category::Private);
+        assert_eq!(private, Some((1, 2, Category::Private)));
+        assert!(match_profile(private, 1, 2, Category::Public).is_none());
+        assert!(match_profile(private, 1, 3, Category::Private).is_none());
+        assert!(match_profile(None, 0, 2, Category::Public).is_none());
+        assert!(match_profile(None, 1, 0, Category::Public).is_none());
         let mut a = Lan::fixture();
         a.profile = 5;
         a.adapter = 7;
+        // A category change must retire the old API/listener, but not change the stored home pin.
+        let public = Lan {
+            category: Category::Public,
+            ..a
+        };
+        assert!(public.is_public() && !a.is_public());
+        assert_ne!(a, public);
+        assert!(a.same_home(public));
+        assert_eq!(a.scope_key(), public.scope_key());
         let mut b = a;
         b.ip = Ipv4Addr::new(192, 168, 250, 101);
         assert!(a.same_home(b) && a.scope_key() == b.scope_key());
@@ -557,6 +619,32 @@ mod tests {
             assert!(!a.same_home(other) && a.scope_key() != other.scope_key());
         }
     }
+    #[test]
+    fn public_network_requires_ethernet_and_narrow_prefix() {
+        let private = Lan::fixture();
+        let public = Lan {
+            category: Category::Public,
+            ..private
+        };
+        assert!(validate_public_candidate(private).is_ok());
+        assert!(validate_public_candidate(public).is_err());
+        let ethernet = Lan {
+            ethernet_mac: Some([2, 1, 2, 3, 4, 5]),
+            ..public
+        };
+        assert!(validate_public_candidate(ethernet).is_ok());
+        assert!(validate_public_candidate(Lan {
+            prefix: 15,
+            ..ethernet
+        })
+        .is_err());
+        assert!(validate_public_candidate(Lan {
+            prefix: 31,
+            ..ethernet
+        })
+        .is_err());
+    }
+
     #[test]
     fn local_only() {
         let l = lan("192.168.213.2", 24);
