@@ -8,9 +8,9 @@
 
 Выпуск 1.2.2 включает модуль **необязательной** настройки температуры (не готовый драйвер). Сначала соберите Sensor-Setup по инструкции в [sensor-helper](../sensor-helper/README.md) и независимо сверьте хеш bootstrap. Хеш входного bootstrap подтверждайте по проверенному артефакту соответствующего выпуска, а не только по имени файла.
 
-    .\installer\Build-Installer.ps1 -Version 1.2.3 -PublicRelease -ServerExe .\server\target\release\pocket-pc-remote.exe -UpdaterExe .\server\target\release\PocketPCRemoteUpdate.exe -SensorSetup .\sensor-helper\dist\PC-Buddy-Sensor-Setup.exe -SensorSha256 $VerifiedSensorSha256 -LicensesDir .\server\licenses
+    .\installer\Build-Installer.ps1 -Version 1.2.4 -PublicRelease -ServerExe .\server\target\release\pocket-pc-remote.exe -UpdaterExe .\server\target\release\PocketPCRemoteUpdate.exe -SensorSetup .\sensor-helper\dist\PC-Buddy-Sensor-Setup.exe -SensorSha256 $VerifiedSensorSha256 -LicensesDir .\server\licenses
 
-Результат: dist\PC-Buddy-Setup-1.2.3-x64.exe. Полное дерево лицензий включает toolchain-runtime и hardware-readers. Неверный хеш дополнения либо версия основного EXE останавливает сборку. Мастер PC Buddy не имеет Authenticode-подписи издателя. Это не отменяет проверку подписи стороннего системного драйвера. Для независимой пересборки используйте SHA-256 своей проверенной сборки; не подменяйте хеши официальной сборки своими.
+Результат: dist\PC-Buddy-Setup-1.2.4-x64.exe. Полное дерево лицензий включает toolchain-runtime и hardware-readers. Неверный хеш дополнения либо версия основного EXE останавливает сборку. Мастер PC Buddy не имеет Authenticode-подписи издателя. Это не отменяет проверку подписи стороннего системного драйвера. Для независимой пересборки используйте SHA-256 своей проверенной сборки; не подменяйте хеши официальной сборки своими.
 
 ## Права, сеть и датчик
 

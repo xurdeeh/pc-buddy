@@ -9,6 +9,8 @@ import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
+import android.view.WindowInsets
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -26,8 +28,18 @@ class MainActivity:Activity() {
     private val bg=Signal.bg; private val panel=Signal.tile; private val accent=Signal.soft; private val fg=Signal.fg
     private val muted=Signal.muted; private val warn=Signal.red; private val line=Signal.border
     private lateinit var face:SignalFace;private lateinit var emotion:TextView;private lateinit var dot:TextView
-    private lateinit var updateBanner:Button;private lateinit var extra:LinearLayout;private val meters=HashMap<String,SignalMeter>()
+    private lateinit var updateNotice:UpdateNotice
+    private lateinit var screenScroll:ScrollView
+    private lateinit var extra:LinearLayout;private val meters=HashMap<String,SignalMeter>()
     private val updateWorker=Executors.newSingleThreadExecutor()
+    // Main-thread ownership of one explicit handoff; old Activity callbacks cannot release a newer tap.
+    private var installAttempt:Any?=null
+    private var installPermissionDialog:AlertDialog?=null
+    private fun finishInstallAttempt(attempt:Any?){
+        if(installAttempt!==attempt)return
+        installAttempt=null
+        if(::updateNotice.isInitialized)updateNotice.action.isEnabled=true
+    }
     private var observedPrefs:android.content.SharedPreferences?=null
     private val offerListener=android.content.SharedPreferences.OnSharedPreferenceChangeListener{_,key->
         if(active && !isDestroyed && (key==null || key=="pending"))refreshOffers()
@@ -93,7 +105,7 @@ class MainActivity:Activity() {
         checkPublic(false)
         if(api!=null){offline("Подключаемся к компьютеру…",false);poll()}else{if(::connButton.isInitialized)connButton.isEnabled=true;restorePair()}
     }
-    override fun onPause(){active=false;epoch++;busy=false;dragging=false;pollPending=false;handler.removeCallbacks(poller);confirmDialog?.dismiss();confirmDialog=null;super.onPause()}
+    override fun onPause(){active=false;epoch++;installPermissionDialog?.dismiss();installPermissionDialog=null;finishInstallAttempt(installAttempt);busy=false;dragging=false;pollPending=false;handler.removeCallbacks(poller);confirmDialog?.dismiss();confirmDialog=null;super.onPause()}
     override fun onPostResume(){super.onPostResume();scanned?.let{scanned=null;connect(it)}}
     override fun onDestroy(){observedPrefs?.unregisterOnSharedPreferenceChangeListener(offerListener);worker.shutdownNow();updateWorker.shutdownNow();super.onDestroy()}
     private fun d(n:Int)=(n*resources.displayMetrics.density+0.5f).toInt()
@@ -117,20 +129,38 @@ class MainActivity:Activity() {
         setTextColor(ColorStateList(arrayOf(intArrayOf(-android.R.attr.state_enabled),intArrayOf()),intArrayOf(muted,ink)))
         setOnClickListener{fn()}
     }
+    private fun addBrandHeader(heading:TextView, gapDp:Int){
+        page.addView(eyebrow(getString(R.string.app_name)));space(page,gapDp);page.addView(heading)
+    }
     private fun section(s:String){space(page,22);page.addView(text(s,12,muted,true).apply{letterSpacing=.10f});space(page,9)}
     private fun base(){
-        val scroll=ScrollView(this).apply{setBackgroundColor(bg);isFillViewport=true;clipToPadding=false}
-        scroll.setOnApplyWindowInsetsListener {v,i->
-            @Suppress("DEPRECATION")
-            v.setPadding(i.systemWindowInsetLeft,i.systemWindowInsetTop,i.systemWindowInsetRight,i.systemWindowInsetBottom); i
+        val layout=column().apply { setBackgroundColor(bg) }
+        layout.setOnApplyWindowInsetsListener {v,i->
+            if(Build.VERSION.SDK_INT>=30){
+                val safe=i.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime())
+                v.setPadding(safe.left,safe.top,safe.right,safe.bottom)
+            }else{
+                @Suppress("DEPRECATION")
+                v.setPadding(i.systemWindowInsetLeft,i.systemWindowInsetTop,i.systemWindowInsetRight,i.systemWindowInsetBottom)
+            }
+            i
         }
+        screenScroll=ScrollView(this).apply{isFillViewport=true}
         page=column().apply{setPadding(d(20),d(22),d(20),d(30));isFocusableInTouchMode=true}
-        scroll.addView(page);setContentView(scroll)
+        screenScroll.addView(page)
+        layout.addView(screenScroll,LinearLayout.LayoutParams(-1,0,1f))
+        // Sibling rather than an overlay: even a two-line notice never covers the last control.
+        updateNotice=UpdateNotice(this).apply{action.setOnClickListener{installReady()}}
+        layout.addView(updateNotice,LinearLayout.LayoutParams(-1,-2).apply{
+            leftMargin=d(20);rightMargin=d(20);bottomMargin=d(16);gravity=Gravity.CENTER_HORIZONTAL
+        })
+        renderUpdate()
+        setContentView(layout)
     }
     private fun eyebrow(s:String)=text(s,12,accent,true).apply{letterSpacing=.12f}
     private fun pairing(){
-        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE);base();page.addView(eyebrow(getString(R.string.app_name)))
-        space(page,12);page.addView(text("Пульт для телефона",32,fg,true));space(page,7)
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE);base()
+        addBrandHeader(text("Пульт для телефона",32,fg,true),12);space(page,7)
         page.addView(text("Компьютер под рукой",19,muted));space(page,26)
         val c=card();c.addView(text("Подключить компьютер",21,fg,true));space(c,9)
         c.addView(text("Подключи телефон к домашнему Wi-Fi и открой приглашение в программе на ПК.",15,muted))
@@ -142,7 +172,7 @@ class MainActivity:Activity() {
         }
         page.addView(secret);space(page,10);connButton=button("Подключиться"){connect(secret.text.toString())}
         page.addView(connButton);space(page,12);errorText=text("",14,warn);errorText.accessibilityLiveRegion=View.ACCESSIBILITY_LIVE_REGION_POLITE;page.addView(errorText)
-        space(page,16);updateBanner=button("Установить обновление",true){installReady()};page.addView(updateBanner);renderUpdate()
+        space(page,16)
         page.addView(button("Проверить обновления приложения"){checkPublic(true)})
         space(page,20);page.addView(text("Только локальная сеть. Не пересылай код: он даёт доступ к пульту.",13,muted))
     }
@@ -189,8 +219,7 @@ class MainActivity:Activity() {
     }
     private fun dashboard(){
         window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE);base();fields.clear()
-        meters.clear();page.addView(eyebrow(getString(R.string.app_name)));space(page,5)
-        val header=row();title=text("Домашний ПК",29,fg,true);weighted(header,title);page.addView(header);space(page,14)
+        meters.clear();title=text("Домашний ПК",29,fg,true);addBrandHeader(title,5);space(page,14)
         val capsule=row().apply{setPadding(d(12),d(4),d(12),d(4));background=Signal.surface(context,28f,Color.rgb(11,12,22),true)}
         face=SignalFace(this);capsule.addView(face,LinearLayout.LayoutParams(d(64),d(40)));gap(capsule,10)
         val separator=View(this).apply{setBackgroundColor(line)};capsule.addView(separator,LinearLayout.LayoutParams(d(1),d(22)));gap(capsule,10)
@@ -199,7 +228,6 @@ class MainActivity:Activity() {
         badge=text("В сети",12,muted);badge.accessibilityLiveRegion=View.ACCESSIBILITY_LIVE_REGION_POLITE;capsule.addView(badge);page.addView(capsule)
         status=text("",13,muted);status.accessibilityLiveRegion=View.ACCESSIBILITY_LIVE_REGION_POLITE;status.setPadding(0,d(9),0,d(4));page.addView(status)
         retryTop=button("Повторить подключение"){handler.removeCallbacks(poller);poll()};page.addView(retryTop);retryTop.visibility=View.GONE
-        updateBanner=button("Установить обновление",true){installReady()};page.addView(updateBanner);updateBanner.visibility=View.GONE
         wakeCard=card();wakeCard.addView(eyebrow("WAKE-ON-LAN"));space(wakeCard,6)
         wakeHint=text("",14,muted);wakeCard.addView(wakeHint);space(wakeCard,12)
         wakeButton=button("Включить ПК",true){if(currentPair?.wakeMac==null)configureWake() else wake()}
@@ -269,7 +297,7 @@ class MainActivity:Activity() {
             for(k in listOf("gpu","vram")){fields[k]?.text="—";fields[k+"Hint"]?.text="Данные устарели"}
             meters["vram"]?.value=0f
         }
-        enable();checkUpdate(false);checkPublic(false);renderUpdate()
+        enable();checkUpdate(false);checkPublic(false)
     }
     private fun enable(){
         val yes=connected&&!busy;volume.visibility=if(connected && snapshot?.opt("volume_percent") is Number)View.VISIBLE else View.GONE;volume.isEnabled=yes && snapshot?.opt("volume_percent") is Number;mute.isEnabled=yes && snapshot?.opt("muted") is Boolean
@@ -310,10 +338,11 @@ class MainActivity:Activity() {
         }
     }
     private fun renderUpdate(){
-        if(!::updateBanner.isInitialized)return
-        val p=pendingInfo
-        updateBanner.visibility=if(p!=null)View.VISIBLE else View.GONE
-        if(p!=null)updateBanner.text=getString(R.string.install_version,p.version)
+        if(!::updateNotice.isInitialized)return
+        val version=pendingInfo?.version
+        updateNotice.bind(version,installAttempt==null)
+        val clearance=if(version==null)0 else d(8)
+        if(screenScroll.paddingBottom!=clearance)screenScroll.setPadding(0,0,0,clearance)
     }
     private fun checkUpdate(manual:Boolean){checkUpdate(manual,false)}
     private fun checkUpdate(manual:Boolean,allowMetered:Boolean){
@@ -352,31 +381,44 @@ class MainActivity:Activity() {
         }
     }
     private fun installReady(){
+        if(!active || installAttempt!=null)return
         val chosen=offers.selected?:return;val pin=currentPair?.pin;val e=epoch
+        val attempt=Any();installAttempt=attempt;updateNotice.action.isEnabled=false
         updateWorker.execute{
             val result=runCatching{
                 val state=OfferStore.read(applicationContext,pin,publicOffersEnabled())
                 state to if(state.selected==chosen)prepareInstaller(chosen.second) else null
             }
             runOnUiThread{
-                if(isDestroyed || !active || e!=epoch || currentPair?.pin!=pin)return@runOnUiThread
+                if(installAttempt!==attempt)return@runOnUiThread
+                if(isDestroyed || !active || e!=epoch || currentPair?.pin!=pin){finishInstallAttempt(attempt);return@runOnUiThread}
                 result.onSuccess{(state,intent)->synchronized(OfferStore.gate){
                     // Prefs were loaded above. If the job withdrew after verification, discard
                     // this tap; the user must explicitly select any remaining LAN alternative.
-                    if(!state.unchanged()){refreshOffers()}else{
+                    if(!state.unchanged()){finishInstallAttempt(attempt);refreshOffers()}else{
                         displayOffers(state)
-                        if(state.selected==chosen)showInstaller(intent)
+                        if(state.selected==chosen)showInstaller(intent,attempt) else finishInstallAttempt(attempt)
                     }
-                }}.onFailure{refreshOffers();Toast.makeText(this,"Установка недоступна. Проверь обновления ещё раз.",Toast.LENGTH_LONG).show()}
+                }}.onFailure{finishInstallAttempt(attempt);refreshOffers();Toast.makeText(this,"Установка недоступна. Проверь обновления ещё раз.",Toast.LENGTH_LONG).show()}
             }
         }
     }
-    private fun showInstaller(intent:Intent?){
+    private fun showInstaller(intent:Intent?,attempt:Any){
         if(intent==null){
-            AlertDialog.Builder(this).setTitle("Разрешение Android").setMessage("Чтобы установить проверенное обновление, разрешите PC Buddy устанавливать приложения из этого источника. После возврата нажмите «Установить обновление» ещё раз.")
-                .setNegativeButton("Отмена",null).setPositiveButton("Открыть настройки"){_,_->runCatching{startActivity(Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,android.net.Uri.parse("package:"+packageName)))}.onFailure{Toast.makeText(this,"Откройте настройки установки приложений вручную.",Toast.LENGTH_LONG).show()}}.show();return
+            var openingSettings=false
+            val dialog=AlertDialog.Builder(this).setTitle("Разрешение Android").setMessage("Чтобы установить проверенное обновление, разрешите PC Buddy устанавливать приложения из этого источника. После возврата снова нажмите «Обновить» внизу экрана.")
+                .setNegativeButton("Отмена",null).setPositiveButton("Открыть настройки"){_,_->
+                    openingSettings=runCatching{startActivity(Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,android.net.Uri.parse("package:"+packageName)))}
+                        .onFailure{Toast.makeText(this,"Откройте настройки установки приложений вручную.",Toast.LENGTH_LONG).show()}.isSuccess
+                }.create()
+            dialog.setOnDismissListener{
+                if(installPermissionDialog===dialog)installPermissionDialog=null
+                if(!openingSettings)finishInstallAttempt(attempt)
+            }
+            installPermissionDialog=dialog;dialog.show();return
         }
-        runCatching{startActivity(intent)}.onFailure{Toast.makeText(this,"Установка недоступна. Проверь обновления ещё раз.",Toast.LENGTH_LONG).show()}
+        // An external activity handoff owns the tap until this Activity pauses.
+        runCatching{startActivity(intent)}.onFailure{finishInstallAttempt(attempt);Toast.makeText(this,"Установка недоступна. Проверь обновления ещё раз.",Toast.LENGTH_LONG).show()}
     }
     private val poller=Runnable{poll()}
     private fun schedule(){handler.removeCallbacks(poller);if(active&&api!=null)handler.postDelayed(poller,if(connected||wakingUntil>now())4000L else 6500L)}

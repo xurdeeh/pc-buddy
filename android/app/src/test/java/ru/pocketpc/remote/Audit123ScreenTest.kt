@@ -57,7 +57,7 @@ class Audit123ScreenTest {
         val ctl=Robolectric.buildActivity(MainActivity::class.java).setup();val a=ctl.get();val p=pair()
         val pub=a.getSharedPreferences("global_releases_v1",0);val lan=a.getSharedPreferences("update_checks",0)
         val publicInfo=UpdateInfo("1.9.9",99,"a".repeat(64),3);val lanInfo=UpdateInfo("1.9.8",98,"b".repeat(64),3)
-        val paints=field(a,"updateBanner").get(a) as Button
+        val paints=(field(a,"updateNotice").get(a) as UpdateNotice).action
         val prepared=AtomicInteger()
         a.publicOffersEnabled={true};a.prepareInstaller={prepared.incrementAndGet();null}
         field(a,"currentPair").set(a,p)
@@ -68,11 +68,11 @@ class Audit123ScreenTest {
             for(withFallback in listOf(false,true)){
                 lan.edit().putString("offer_"+p.pin,if(withFallback)lanInfo.json().toString() else null).commit()
                 GlobalRelease.saveOffer(pub,publicInfo,System.currentTimeMillis())
-                awaitUi{paints.visibility==View.VISIBLE && paints.text.endsWith(publicInfo.version)}
+                awaitUi{paints.isShown && paints.contentDescription?.toString()?.endsWith(publicInfo.version)==true}
                 // Same publication operation as the JobService. Tap before allowing the UI observer
                 // to repaint. No pause/resume, no real APK launch and no silent fallback selection.
                 GlobalRelease.saveOffer(pub,null,System.currentTimeMillis());paints.performClick()
-                awaitUi{if(withFallback)paints.visibility==View.VISIBLE && paints.text.endsWith(lanInfo.version) else paints.visibility==View.GONE}
+                awaitUi{if(withFallback)paints.isShown && paints.contentDescription?.toString()?.endsWith(lanInfo.version)==true else !paints.isShown}
                 val drained=CountDownLatch(1)
                 (field(a,"updateWorker").get(a) as java.util.concurrent.ExecutorService).execute{drained.countDown()}
                 assertTrue(drained.await(3,TimeUnit.SECONDS));shadowOf(Looper.getMainLooper()).idle()
@@ -80,15 +80,66 @@ class Audit123ScreenTest {
             }
             // Background withdrawal alone also removes the foreground banner without a tap.
             lan.edit().remove("offer_"+p.pin).commit();GlobalRelease.saveOffer(pub,publicInfo,System.currentTimeMillis())
-            awaitUi{paints.text.endsWith(publicInfo.version)};GlobalRelease.saveOffer(pub,null,System.currentTimeMillis())
-            awaitUi{paints.visibility==View.GONE}
+            awaitUi{paints.contentDescription?.toString()?.endsWith(publicInfo.version)==true};GlobalRelease.saveOffer(pub,null,System.currentTimeMillis())
+            awaitUi{!paints.isShown}
             // A job can also withdraw while file/package validation is in flight.
             a.prepareInstaller={prepared.incrementAndGet();GlobalRelease.saveOffer(pub,null,System.currentTimeMillis());null}
             GlobalRelease.saveOffer(pub,publicInfo,System.currentTimeMillis())
-            awaitUi{paints.visibility==View.VISIBLE && paints.text.endsWith(publicInfo.version)}
-            paints.performClick();awaitUi{paints.visibility==View.GONE && prepared.get()==1}
+            awaitUi{paints.isShown && paints.contentDescription?.toString()?.endsWith(publicInfo.version)==true}
+            paints.performClick();awaitUi{!paints.isShown && prepared.get()==1}
             assertNull(org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog())
         }finally{testFiles.forEach{it.delete()};ctl.pause().stop().destroy()}
+    }
+    @Test @Config(sdk=[34]) fun repeatedInstallTapsHaveOneHandoffAndDoNotSurviveRecreation() {
+        val ctl=Robolectric.buildActivity(MainActivity::class.java).setup()
+        val a=ctl.get(); val count=AtomicInteger()
+        val pub=a.getSharedPreferences("global_releases_v1",0)
+        val info=UpdateInfo("2.0.0",20,"c".repeat(64),3)
+        val file=AppUpdate.ready(a,info)
+        val began=CountDownLatch(1); val proceed=CountDownLatch(1)
+        val oldWork=CountDownLatch(1); val destroyGate=CountDownLatch(1)
+        var destroyed=false
+        try {
+            a.publicOffersEnabled={true}; file.parentFile!!.mkdirs(); file.writeText("abc")
+            val tap=(field(a,"updateNotice").get(a) as UpdateNotice).action
+            GlobalRelease.saveOffer(pub,info,System.currentTimeMillis())
+            awaitUi{tap.isShown && tap.isEnabled}
+            a.prepareInstaller={count.incrementAndGet();began.countDown();check(proceed.await(4,TimeUnit.SECONDS));null}
+            tap.performClick();tap.performClick()
+            assertTrue(began.await(2,TimeUnit.SECONDS));assertFalse(tap.isEnabled)
+            proceed.countDown()
+            awaitUi{org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog()?.isShowing==true}
+            val dlg=org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog()!!
+            tap.performClick();assertEquals(1,count.get())
+            dlg.cancel();awaitUi{tap.isEnabled}
+
+            val simulated=android.content.Intent(a,QrActivity::class.java) // Robolectric records this; never launched.
+            a.prepareInstaller={count.incrementAndGet();simulated}
+            tap.performClick();tap.performClick()
+            awaitUi{shadowOf(a).peekNextStartedActivity()!=null}
+            assertEquals(simulated.component,shadowOf(a).nextStartedActivity.component)
+            assertNull(shadowOf(a).nextStartedActivity); assertEquals(2,count.get())
+            ctl.pause().resume();awaitUi{tap.isEnabled && tap.isShown}
+
+            a.prepareInstaller={
+                count.incrementAndGet();oldWork.countDown()
+                try { destroyGate.await(4,TimeUnit.SECONDS) } catch (_:InterruptedException) { }
+                simulated
+            }
+            tap.performClick(); assertTrue(oldWork.await(2,TimeUnit.SECONDS))
+            ctl.pause().stop().destroy();destroyed=true;destroyGate.countDown()
+            val oldWorker=field(a,"updateWorker").get(a) as java.util.concurrent.ExecutorService
+            assertTrue(oldWorker.awaitTermination(3,TimeUnit.SECONDS))
+            val replacement=Robolectric.buildActivity(MainActivity::class.java).setup()
+            try {
+                val fresh=replacement.get(); fresh.publicOffersEnabled={true}; call(fresh,"refreshOffers")
+                val next=(field(fresh,"updateNotice").get(fresh) as UpdateNotice).action
+                awaitUi{next.isShown && next.isEnabled}
+                assertNull(shadowOf(fresh).nextStartedActivity);assertEquals(3,count.get())
+            } finally { replacement.pause().stop().destroy() }
+        } finally {
+            proceed.countDown();destroyGate.countDown(); if(!destroyed)ctl.pause().stop().destroy();file.delete()
+        }
     }
     @Test fun rapidRefreshCoalescesAndPrepareErrorsAreVisible(){
         val ctl=Robolectric.buildActivity(MainActivity::class.java).setup();val a=ctl.get();val p=pair()

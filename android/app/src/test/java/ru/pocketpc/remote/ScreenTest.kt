@@ -26,7 +26,7 @@ class ScreenTest {
         org.robolectric.RuntimeEnvironment.getApplication().getSharedPreferences("global_releases_v1",0)
             .edit().putLong("last",System.currentTimeMillis()).commit()
     }
-    private fun get(a:MainActivity,key:String):Any=MainActivity::class.java.getDeclaredField(key).let{it.isAccessible=true;it.get(a)}
+    private fun get(a:MainActivity,key:String):Any=MainActivity::class.java.getDeclaredField(key).let{it.isAccessible=true;requireNotNull(it.get(a)) { "Uninitialized test field: $key" }}
     private fun invoke(a:MainActivity,s:String,vararg param:Pair<Class<*>,Any>){
         MainActivity::class.java.getDeclaredMethod(s,*param.map{it.first}.toTypedArray()).also{it.isAccessible=true}.invoke(a,*param.map{it.second}.toTypedArray())
     }

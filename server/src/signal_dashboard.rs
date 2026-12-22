@@ -211,8 +211,11 @@ fn geom(w: i32, h: i32, d: u32) -> (RECT, RECT, [RECT; 2]) {
     let second = rect(x, cy + k(40), w - pad, cy + k(73));
     (l, q, [second, first])
 }
-unsafe fn button(dc: HDC, r: RECT, id: u16, mode: Reveal, flags: u32, d: u32) {
-    let primary = id == REVEAL;
+fn check_box(w: i32, d: u32) -> RECT {
+    rect(w - px(d, 210), px(d, 16), w - px(d, 32), px(d, 47))
+}
+unsafe fn button(dc: HDC, r: RECT, id: u16, text: &str, flags: u32, d: u32) {
+    let primary = id == REVEAL || (id == CHECK_UPDATE && flags & SF_OFFER != 0);
     let k = |v| px(d, v);
     let disabled = flags & 0x06 != 0;
     let active = !disabled && flags & SF_DOWN != 0;
@@ -264,13 +267,12 @@ unsafe fn button(dc: HDC, r: RECT, id: u16, mode: Reveal, flags: u32, d: u32) {
             );
         }
     }
-    let text = button_name(id, mode);
     let off = if active { k(1) } else { 0 };
     label(
         dc,
         rect(r.left, r.top + off, r.right, r.bottom + off),
         text,
-        k(15),
+        k(if id == CHECK_UPDATE { 13 } else { 15 }),
         600,
         fg,
         DT_CENTER | DT_SINGLELINE | DT_VCENTER,
@@ -282,7 +284,12 @@ unsafe fn layout(hwnd: HWND, s: &State) {
     let d = dpi(hwnd);
     let mut r: RECT = zeroed();
     GetClientRect(hwnd, &mut r);
-    for (id, b) in [COPY, REVEAL].into_iter().zip(geom(r.right, r.bottom, d).2) {
+    let [copy, reveal] = geom(r.right, r.bottom, d).2;
+    for (id, b) in [
+        (COPY, copy),
+        (REVEAL, reveal),
+        (CHECK_UPDATE, check_box(r.right, d)),
+    ] {
         let child = GetDlgItem(hwnd, id as i32);
         if !child.is_null() {
             MoveWindow(
@@ -387,7 +394,7 @@ unsafe fn panel(
         .strip_prefix("https://")
         .unwrap_or(&data.address);
     draw(
-        rect(pad + k(209), k(11), w - pad, k(51)),
+        rect(pad + k(209), k(11), check_box(w, d).left - k(76), k(51)),
         &if short.is_empty() {
             data.status.clone()
         } else {
@@ -397,6 +404,37 @@ unsafe fn panel(
         450,
         MUTED,
     );
+    let check = check_box(w, d);
+    label(
+        dc,
+        rect(
+            check.left - k(70),
+            check.top,
+            check.left - k(10),
+            check.bottom,
+        ),
+        concat!("v", env!("CARGO_PKG_VERSION")),
+        k(13),
+        550,
+        MUTED,
+        DT_RIGHT | DT_SINGLELINE | DT_VCENTER,
+        false,
+    );
+    if include_buttons {
+        let state = s.updates.borrow();
+        button(
+            dc,
+            check,
+            CHECK_UPDATE,
+            &state.status.caption(),
+            if state.status.actionable_offer() {
+                SF_OFFER
+            } else {
+                0
+            },
+            d,
+        );
+    }
     brush(dc, &rect(1, k(62), w - 1, k(62) + 1), RULE);
     if let Some(ref a) = g {
         a.face(face_box(d), v.mood(), s.live.blink.get(), scale);
@@ -632,7 +670,7 @@ unsafe fn panel(
                 dc,
                 r,
                 id,
-                s.render_mode(),
+                button_name(id, s.render_mode()),
                 if id == REVEAL { s.demo_button_flags } else { 0 },
                 d,
             );
@@ -641,11 +679,7 @@ unsafe fn panel(
     brush(dc, &rect(pad, h - k(35), w - pad, h - k(35) + 1), RULE);
     draw(
         rect(pad, h - k(31), w - pad, h - k(5)),
-        if s.smoke {
-            "Демо · QR-код не даёт доступа к ПК"
-        } else {
-            s.notice.get()
-        },
+        &s.footer(),
         12,
         400,
         MUTED,

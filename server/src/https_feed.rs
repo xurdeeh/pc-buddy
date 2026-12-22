@@ -70,6 +70,21 @@ impl Channel {
         };
         Ok(Self { base: b, gh_prefix })
     }
+    // Navigate only to the same GitHub project selected when this binary was built.
+    // Local file overrides, alternate web feeds and offline feeds do not get a browser URL.
+    #[allow(
+        dead_code,
+        reason = "The shared transport is also compiled in the headless updater."
+    )]
+    pub fn publisher_page(&self, built_base: Option<&str>) -> Option<String> {
+        if self.base.host != "github.com"
+            || built_base? != format!("https://github.com{}", self.base.path)
+        {
+            return None;
+        }
+        let project = self.base.path.strip_suffix("/releases/latest/download/")?;
+        Some(format!("https://github.com{project}/releases"))
+    }
     fn allowed(&self, u: &Url) -> bool {
         if u.host == self.base.host {
             let path = u.path.split('?').next().unwrap_or("");
@@ -246,6 +261,28 @@ unsafe fn header(h: *mut c_void, k: u32) -> R<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn release_browser_link_stays_with_its_build_publisher_or_is_absent() {
+        let a = "https://github.com/example/project/releases/latest/download/";
+        let b = "https://github.com/other/fork/releases/latest/download/";
+        let ca = Channel::parse(a).unwrap();
+        assert_eq!(
+            ca.publisher_page(Some(a)).as_deref(),
+            Some("https://github.com/example/project/releases")
+        );
+        assert!(ca.publisher_page(Some(b)).is_none());
+        assert!(Channel::parse(b).unwrap().publisher_page(Some(a)).is_none());
+        assert!(ca.publisher_page(None).is_none());
+        assert!(ca.publisher_page(Some("disabled")).is_none());
+        let custom = "https://updates.example.org/project/";
+        assert!(Channel::parse(custom)
+            .unwrap()
+            .publisher_page(Some(custom))
+            .is_none());
+        assert!(super::super::Source::Offline(std::path::PathBuf::new())
+            .publisher_page()
+            .is_none());
+    }
     #[test]
     fn release_redirect_policy() {
         let c = Channel::parse("https://github.com/acme/app/releases/latest/download/").unwrap();

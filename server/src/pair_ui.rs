@@ -26,6 +26,10 @@ use windows_sys::Win32::{
 const COPY: u16 = 101;
 const REVEAL: u16 = 102;
 const SUMMARY: u16 = 103;
+const CHECK_UPDATE: u16 = 104;
+const UPDATE_TIMER: usize = 3;
+const UPDATE_DONE: u32 = WM_APP + 32;
+use crate::update_watch::{self, Action, Click, Status, Watch};
 const CLEAR_CLIP: usize = 1;
 const RESTORE: u32 = WM_APP + 31;
 const IDLE_NOTICE: &str =
@@ -173,6 +177,9 @@ impl Invite {
 struct State {
     live: Live,
     hot: Cell<HWND>,
+    updates: RefCell<Watch>,
+    update_notice: Cell<bool>,
+    schedule: Cell<Option<update_watch::Schedule>>,
     demo_button_flags: u32,
     invite: RefCell<Invite>,
     network: Option<Arc<crate::server::NetworkView>>,
@@ -200,7 +207,52 @@ fn visible_invitation(
         mode
     }
 }
+fn footer_for(status: &Status, notice: &str, manual: bool, demo: bool) -> String {
+    if notice != NO_TRAY
+        && (manual || notice == IDLE_NOTICE || matches!(status, Status::Full { .. }))
+    {
+        let detail = status.detail();
+        if !detail.is_empty() {
+            return detail;
+        }
+    }
+    if demo {
+        "Демо · QR-код не даёт доступа к ПК".into()
+    } else {
+        notice.into()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn offer_never_replaces_the_tray_hint_or_other_footer_notice() {
+    let offered = Status::demo_available();
+    for manual in [true, false] {
+        for notice in [IDLE_NOTICE, NO_TRAY, "Код скопирован"] {
+            assert_eq!(footer_for(&offered, notice, manual, false), notice);
+        }
+    }
+    let failure = Status::Failed("Не удалось проверить обновление.");
+    assert_eq!(
+        footer_for(&failure, IDLE_NOTICE, true, false),
+        failure.detail()
+    );
+    let full = Status::Full {
+        version: "1.2.5".into(),
+        page: None,
+    };
+    assert!(footer_for(&full, IDLE_NOTICE, false, false).contains("полный установщик"));
+}
+
 impl State {
+    fn footer(&self) -> String {
+        footer_for(
+            &self.updates.borrow().status,
+            self.notice.get(),
+            self.update_notice.get(),
+            self.smoke,
+        )
+    }
     fn render_mode(&self) -> Reveal {
         // WM_PRINTCLIENT or a queued paint can precede WM_TIMER after resume or reconnection.
         visible_invitation(
@@ -443,7 +495,7 @@ unsafe fn update_accessible(hwnd: HWND, v: &Reading) {
         format!("{}, {}", percent(v.gpu), temp(v.gt))
     };
     let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const State;
-    let hint = state.as_ref().map_or("", |s| s.notice.get());
+    let hint = state.as_ref().map_or_else(String::new, State::footer);
     let network = state.as_ref().map_or("Домашняя сеть недоступна", |s| {
         s.invite.borrow().spoken_network()
     });
@@ -519,6 +571,7 @@ unsafe fn label(
 include!("signal_dashboard.rs");
 // Mouse tracking is event-driven. Keep the system BUTTON implementation for Tab, Space,
 // click/capture, accessibility and dialog navigation; customize only cursor + painting.
+const SF_OFFER: u32 = 0x10000; // local paint flag; not a native ODS bit
 const SF_HOT: u32 = 0x40; // ODS_HOTLIGHT
 const SF_DOWN: u32 = 0x01; // ODS_SELECTED
 const SF_FOCUS: u32 = 0x10;
@@ -745,6 +798,37 @@ unsafe fn hide_panel(hwnd: HWND, s: &State) {
         InvalidateRect(hwnd, null(), 0);
     }
 }
+unsafe fn render_updates(hwnd: HWND, s: &State) {
+    // Drop the RefCell borrow before changing the HWND: Windows can redraw synchronously.
+    let (busy, caption) = {
+        let w = s.updates.borrow();
+        (
+            w.busy() || matches!(w.status, Status::Checking | Status::Installing),
+            w.status.caption(),
+        )
+    };
+    let control = GetDlgItem(hwnd, CHECK_UPDATE as i32);
+    if !control.is_null() {
+        SetWindowTextW(control, wide(&caption).as_ptr());
+        enable_button(control, !busy);
+        InvalidateRect(control, null(), 0);
+    }
+    update_accessible(hwnd, &s.live.value.get());
+    InvalidateRect(hwnd, null(), 0);
+}
+
+unsafe fn queue_update(hwnd: HWND, s: &State, action: Action) {
+    if s.smoke || s.network.is_none() {
+        return;
+    }
+    let h = hwnd as usize;
+    s.updates.borrow_mut().start(action, move || {
+        // Payload-free wake only; stale HWND notifications cannot access another window's state.
+        PostMessageW(h as HWND, UPDATE_DONE, 0, 0);
+    });
+    render_updates(hwnd, s);
+}
+
 unsafe fn tray_choice(hwnd: HWND, s: &State, command: u32) {
     match command {
         pair_tray::OPEN => show_panel(hwnd, s),
@@ -788,9 +872,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             // Only TrackPopupMenu's own returned user selection may toggle this option.
             let enabled = !s.smoke && crate::startup::enabled();
             let cmd = s.tray.menu(hwnd, lp, enabled);
-            if cmd == pair_tray::UPDATE && !s.smoke {
-                crate::update_watch::manual();
-            } else if cmd == pair_tray::AUTOSTART && !s.smoke {
+            if cmd == pair_tray::AUTOSTART && !s.smoke {
+                s.update_notice.set(false);
                 match crate::startup::set(!enabled) {
                     Ok(()) => s.notice.set(if enabled {
                         "Запуск с Windows выключен."
@@ -830,11 +913,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 label(
                     it.dc,
                     it.area,
-                    if s.smoke {
-                        "Демо · QR-код не даёт доступа к ПК"
-                    } else {
-                        s.notice.get()
-                    },
+                    &s.footer(),
                     px(dpi(hwnd), 12),
                     400,
                     MUTED,
@@ -843,13 +922,29 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 );
                 return 1;
             }
-            if it.ty == 4 && [COPY, REVEAL].contains(&(it.id as u16)) {
+            if it.ty == 4 && [COPY, REVEAL, CHECK_UPDATE].contains(&(it.id as u16)) {
+                let id = it.id as u16;
+                let (caption, accent) = if id == CHECK_UPDATE {
+                    let w = s.updates.borrow();
+                    (
+                        w.status.caption(),
+                        if w.status.actionable_offer() {
+                            SF_OFFER
+                        } else {
+                            0
+                        },
+                    )
+                } else {
+                    (std::borrow::Cow::Borrowed(button_name(id, s.mode.get())), 0)
+                };
                 button(
                     it.dc,
                     it.area,
-                    it.id as u16,
-                    s.mode.get(),
-                    (it.flags & !SF_HOT) | if s.hot.get() == it.window { SF_HOT } else { 0 },
+                    id,
+                    &caption,
+                    (it.flags & !SF_HOT)
+                        | accent
+                        | if s.hot.get() == it.window { SF_HOT } else { 0 },
                     dpi(hwnd),
                 );
                 1
@@ -914,6 +1009,58 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             if ((wp >> 16) & 0xffff) != 0 {
                 return 0;
             }
+            let id = wp as u16;
+            if id == CHECK_UPDATE {
+                let button = GetDlgItem(hwnd, id as i32);
+                if s.smoke
+                    || button.is_null()
+                    || button != lp as HWND
+                    || IsWindowVisible(button) == 0
+                    || IsWindowEnabled(button) == 0
+                {
+                    return 0;
+                }
+                let click = s.updates.borrow().status.click();
+                s.update_notice.set(true);
+                match click {
+                    Some(Click::Run(Action::Install(offer))) => {
+                        // This dialog is reached only from a real click on the visible offer.
+                        // A timer never calls it. Watch also rejects a changed offer after return.
+                        let prompt = format!(
+                            "Установить PC Buddy {}?\n\nПрограмма закроется и запустится снова.",
+                            offer.version
+                        );
+                        let yes = MessageBoxW(
+                            hwnd,
+                            wide(&prompt).as_ptr(),
+                            wide("Обновление PC Buddy").as_ptr(),
+                            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+                        ) == IDYES;
+                        if yes {
+                            queue_update(hwnd, s, Action::Install(offer));
+                        }
+                    }
+                    Some(Click::Run(Action::Check)) => queue_update(hwnd, s, Action::Check),
+                    Some(Click::Page(page)) => {
+                        // Owned trusted URL; no borrow survives entry into the shell/COM.
+                        let opened = windows_sys::Win32::UI::Shell::ShellExecuteW(
+                            hwnd,
+                            wide("open").as_ptr(),
+                            wide(&page).as_ptr(),
+                            null(),
+                            null(),
+                            SW_SHOWNORMAL,
+                        );
+                        if opened as isize <= 32 {
+                            s.updates.borrow_mut().status = Status::Failed("Не удалось открыть браузер. Скачай полный установщик у издателя PC Buddy.");
+                            render_updates(hwnd, s);
+                        }
+                    }
+                    None => {}
+                }
+                return 0;
+            }
+            s.update_notice.set(false);
             let previous = s.mode.get();
             refresh_invite(hwnd, s);
             if s.mode.get() != previous {
@@ -981,6 +1128,22 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             InvalidateRect(hwnd, null(), 0);
             0
         }
+        WM_TIMER if wp == UPDATE_TIMER => {
+            if let Some(schedule) = s.schedule.get() {
+                let (next, due, wait) = schedule.tick(Instant::now());
+                s.schedule.set(Some(next));
+                SetTimer(hwnd, UPDATE_TIMER, wait, None);
+                if due {
+                    queue_update(hwnd, s, Action::Check);
+                }
+            }
+            0
+        }
+        UPDATE_DONE => {
+            s.updates.borrow_mut().finish();
+            render_updates(hwnd, s);
+            0
+        }
         WM_TIMER if wp == ANIM => {
             if !s.smoke && !s.live.closed.get() {
                 refresh_invite(hwnd, s);
@@ -1020,6 +1183,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             s.live.closed.set(true);
             KillTimer(hwnd, ANIM);
             KillTimer(hwnd, CLEAR_CLIP);
+            KillTimer(hwnd, UPDATE_TIMER);
             s.tray.remove(hwnd);
             s.stop.store(true, Ordering::Release);
             if !s.smoke {
@@ -1084,7 +1248,7 @@ unsafe fn test_button_feedback(parent: HWND, s: &State) -> Result<(), String> {
             Ok(color)
         }
     };
-    for id in [REVEAL, COPY] {
+    for id in [REVEAL, COPY, CHECK_UPDATE] {
         let b = GetDlgItem(parent, id as i32);
         if b.is_null() {
             return Err("Не найдена кнопка PC Buddy".into());
@@ -1205,10 +1369,61 @@ unsafe fn accessible_summary(hwnd: HWND) -> Result<String, String> {
 }
 unsafe fn gui_smoke(hwnd: HWND, s: &State) -> Result<(), String> {
     test_button_feedback(hwnd, s)?;
+    let old_notice = s.notice.replace("Запуск с Windows выключен.");
+    let control = GetDlgItem(hwnd, CHECK_UPDATE as i32);
+    let read = || {
+        let mut buf = [0u16; 128];
+        let n = GetWindowTextW(control, buf.as_mut_ptr(), buf.len() as i32);
+        String::from_utf16_lossy(&buf[..n.max(0) as usize])
+    };
+    let origin = || {
+        let mut r: RECT = zeroed();
+        GetWindowRect(control, &mut r);
+        (r.left, r.top, r.right, r.bottom)
+    };
+    let place = origin();
+    for (state, label, enabled) in [
+        (Status::Idle, "Проверить обновления", true),
+        (Status::Checking, "Проверяем…", false),
+        (Status::demo_available(), "Установить 1.2.5", true),
+        (
+            Status::Full {
+                version: "1.2.5".into(),
+                page: Some("https://github.com/example/project/releases".into()),
+            },
+            "Открыть выпуски",
+            true,
+        ),
+    ] {
+        s.updates.borrow_mut().status = state;
+        render_updates(hwnd, s);
+        if GetDlgItem(hwnd, CHECK_UPDATE as i32) != control
+            || origin() != place
+            || IsWindowVisible(control) == 0
+            || (IsWindowEnabled(control) != 0) != enabled
+            || read() != label
+        {
+            return Err("Единая кнопка обновлений потеряла место, действие или имя".into());
+        }
+        if label == "Установить 1.2.5"
+            && (s.footer().contains("1.2.5") || s.footer().contains("Доступна версия"))
+        {
+            return Err("Нижняя строка дублирует предложение в шапке".into());
+        }
+        // All synthetic clicks, including opening a publisher page, must stay inert.
+        SendMessageW(hwnd, WM_COMMAND, CHECK_UPDATE as usize, control as isize);
+        if s.updates.borrow().busy() {
+            return Err("Демо запустило обновление".into());
+        }
+    }
+    s.updates.borrow_mut().status = Status::Idle;
+    s.notice.set(old_notice);
+    render_updates(hwnd, s);
     let first = GetNextDlgTabItem(hwnd, null_mut(), 0);
     let next = GetNextDlgTabItem(hwnd, first, 0);
     if first != GetDlgItem(hwnd, REVEAL as i32)
         || next != GetDlgItem(hwnd, COPY as i32)
+        || GetNextDlgTabItem(hwnd, next, 0) != GetDlgItem(hwnd, CHECK_UPDATE as i32)
         || GetNextDlgTabItem(hwnd, next, 1) != first
     {
         return Err("Порядок клавиатурного фокуса не соответствует кнопкам".into());
@@ -1363,6 +1578,9 @@ fn run_mode(
         live: Live::new(smoke),
         hot: Cell::new(null_mut()),
         demo_button_flags: 0,
+        schedule: Cell::new(None),
+        update_notice: Cell::new(false),
+        updates: RefCell::default(),
         invite: RefCell::new(invite),
         network,
         revision: Cell::new(None),
@@ -1463,12 +1681,13 @@ fn run_mode(
         for (id, text) in [
             (REVEAL, button_name(REVEAL, Reveal::Hidden)),
             (COPY, button_name(COPY, Reveal::Hidden)),
+            (CHECK_UPDATE, &*Status::Idle.caption()),
         ] {
             let btn = CreateWindowExW(
                 0,
                 wide("BUTTON").as_ptr(),
                 wide(text).as_ptr(),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32,
+                WS_CHILD | WS_TABSTOP | BS_OWNERDRAW as u32 | WS_VISIBLE,
                 0,
                 0,
                 5,
@@ -1575,6 +1794,12 @@ fn run_mode(
             UpdateWindow(win);
         }
         if let Some(net) = &state.network {
+            if update_watch::installed() {
+                state
+                    .schedule
+                    .set(Some(update_watch::Schedule::startup(Instant::now())));
+                SetTimer(win, UPDATE_TIMER, update_watch::STARTUP_MS, None);
+            }
             net.ui_ready();
         }
         let mut msg: MSG = zeroed();
@@ -1640,6 +1865,15 @@ pub fn preview(path: &std::path::Path) -> Result<(), String> {
     let state = State {
         live: Live::new(true),
         hot: Cell::new(null_mut()),
+        updates: RefCell::new({
+            let mut w = Watch::default();
+            if std::env::var("PC_BUDDY_DEMO_BUTTON_STATE").as_deref() == Ok("available") {
+                w.status = Status::demo_available();
+            }
+            w
+        }),
+        schedule: Cell::new(None),
+        update_notice: Cell::new(false),
         demo_button_flags: match std::env::var("PC_BUDDY_DEMO_BUTTON_STATE").as_deref() {
             Ok("hover") => SF_HOT,
             Ok("pressed") => SF_DOWN,

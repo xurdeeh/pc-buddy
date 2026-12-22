@@ -90,7 +90,6 @@ fn normal(reset: bool, background: bool) -> Result<(), String> {
             result
         })
         .map_err(|_| "Сетевой поток недоступен.")?;
-    update_watch::start();
     let ui = pair_ui::run_network(net, background, stop);
     let _ = quit.send(());
     let net = t

@@ -274,6 +274,17 @@ pub enum Source {
     Online(https_feed::Channel),
 }
 impl Source {
+    #[allow(
+        dead_code,
+        reason = "Browser navigation is available only in the main window."
+    )]
+    pub fn publisher_page(&self) -> Option<String> {
+        match self {
+            Self::Online(c) => c.publisher_page(option_env!("PCBUDDY_UPDATE_BASE")),
+            Self::Offline(_) => None,
+        }
+    }
+
     pub fn from_install(d: &Path) -> Result<Self> {
         let local = d.join("release-feed.txt");
         match fs::symlink_metadata(&local) {
@@ -546,10 +557,10 @@ pub fn exe_version(p: &Path) -> Result<String> {
     }
 }
 #[allow(dead_code)]
-pub fn helper_supports_handshake(p: &Path) -> bool {
+pub fn helper_accepts_offer(p: &Path) -> bool {
     exe_version(p)
         .and_then(|v| version(&v))
-        .is_ok_and(|v| v >= [1, 2, 3])
+        .is_ok_and(|v| v >= [1, 2, 4])
 }
 
 fn signed_payload(raw: &[u8], pk: &[u8]) -> Result<Vec<u8>> {
@@ -581,7 +592,9 @@ impl Source {
     /// The v1 latest manifest remains readable by older mobile/desktop clients.
     /// New clients also require an authenticated, version-bound policy before swapping EXEs.
     #[allow(dead_code)]
-    pub fn main_only(&self, m: &Manifest, helper: &Path) -> Result<()> {
+    pub fn check_inventory_metadata(&self, m: &Manifest, helper: &Path) -> Result<()> {
+        // This read-only API can only fetch a signed JSON inventory, never an asset.
+        version(&m.version)?;
         let name = format!("artifacts-{}.json", m.version);
         let raw = match self {
             Self::Offline(d) => read(&d.join(name), 16384),

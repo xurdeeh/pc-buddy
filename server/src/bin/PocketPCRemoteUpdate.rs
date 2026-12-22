@@ -109,7 +109,18 @@ fn replace(target: &Path, from: &Path, backup: Option<&Path>) -> Result<()> {
     }
     Ok(())
 }
-fn apply(pid: u32) -> Result<()> {
+fn accepted_offer(
+    expected_version: &str,
+    expected_hash: &str,
+    m: &release::Manifest,
+) -> Result<()> {
+    if m.version != expected_version || m.windows.sha256 != expected_hash {
+        return Err("offer changed; check again".into());
+    }
+    Ok(())
+}
+
+fn apply(pid: u32, expected_version: &str, expected_hash: &str) -> Result<()> {
     if elevated()? {
         return Err("updates run without elevation only".into());
     }
@@ -156,6 +167,9 @@ fn apply(pid: u32) -> Result<()> {
     }
     let root = release::Source::from_install(&d)?;
     let m = root.manifest()?;
+    // The main UI and helper read separately. Never silently substitute a newer, even
+    // validly signed release for the version/digest explicitly accepted in the UI.
+    accepted_offer(expected_version, expected_hash, &m)?;
     let current = exe_version(&target)?;
     if version(&current)? >= version(&m.version)? {
         return Ok(());
@@ -171,7 +185,7 @@ fn apply(pid: u32) -> Result<()> {
     if release::previously_rejected(&d, &m.windows.sha256)? {
         return Err("release previously failed".into());
     }
-    root.main_only(&m, &d.join("PocketPCRemoteUpdate.exe"))?;
+    root.check_inventory_metadata(&m, &d.join("PocketPCRemoteUpdate.exe"))?;
     let bytes = root.asset(&m.windows, false)?;
     let nonce = id()?;
     let stage = Stage(d.join(format!("PocketPCRemote.staged-{nonce}.exe")));
@@ -367,10 +381,10 @@ mod interrupted_rollback_tests {
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let r = match args.as_slice() {
-        [op, pid] if op == "--apply" => pid
+        [op, pid, version, digest] if op == "--apply-offer" => pid
             .parse::<u32>()
             .map_err(|_| "invalid pid".to_string())
-            .and_then(apply),
+            .and_then(|pid| apply(pid, version, digest)),
         [op] if op == "--verify-offline-metadata" => {
             release::android_manifest().map(|m| println!("verified metadata {}", m.version))
         }
@@ -384,7 +398,7 @@ fn main() {
             println!("verified {}", m.version);
             Ok(())
         })(),
-        _ => Err("Usage: --verify-feed or internal --apply".into()),
+        _ => Err("Usage: --verify-feed or internal --apply-offer PID VERSION SHA256".into()),
     };
     if let Err(e) = r {
         eprintln!("{e}");
@@ -395,6 +409,20 @@ fn main() {
 #[cfg(test)]
 mod transaction_tests {
     use super::*;
+    #[test]
+    fn helper_refuses_a_republished_or_newer_offer_before_swap() {
+        let v = "1.2.5";
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        let candidate = |version: &str, digest: &str| -> release::Manifest {
+            let blob = serde_json::json!({"sha256":digest,"size":10});
+            serde_json::from_value(serde_json::json!({"schema":1,"product":"pocket-pc-remote","version":version,"version_code":8,"windows":blob,"android":blob})).unwrap()
+        };
+        assert!(accepted_offer(v, &a, &candidate(v, &a)).is_ok());
+        assert!(accepted_offer(v, &a, &candidate(v, &b)).is_err());
+        assert!(accepted_offer(v, &a, &candidate("1.2.6", &a)).is_err());
+        assert!(accepted_offer(v, &a, &candidate("1.2.6", &b)).is_err());
+    }
     #[test]
     fn atomic_replace_then_restore_keeps_both_versions() {
         let d = std::env::temp_dir().join(format!("pc-buddy-swap-{}", id().unwrap()));

@@ -19,7 +19,6 @@ pub(super) const MENU: u32 = WM_APP + 30;
 pub(super) const OPEN: u32 = 0x791;
 pub(super) const EXIT: u32 = 0x792;
 pub(super) const AUTOSTART: u32 = 0x793;
-pub(super) const UPDATE: u32 = 0x794;
 pub(super) const SYS_EXIT: usize = 0x1340;
 const ID: u32 = 1;
 #[derive(Default)]
@@ -158,12 +157,6 @@ impl Tray {
             MF_STRING | if autostart { MF_CHECKED } else { MF_UNCHECKED },
             AUTOSTART as usize,
             wide("Запускать с Windows").as_ptr(),
-        );
-        AppendMenuW(
-            menu,
-            MF_STRING,
-            UPDATE as usize,
-            wide("Проверить обновления").as_ptr(),
         );
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, EXIT as usize, wide("Выйти").as_ptr());
