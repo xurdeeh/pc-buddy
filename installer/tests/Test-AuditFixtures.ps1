@@ -10,6 +10,27 @@ $wizard=$asm.GetType('Wizard');$version=$brand.GetField('Version',$private[0]).G
 $tmp=Join-Path $Stage ('regression-'+[guid]::NewGuid().ToString('N'));[void][IO.Directory]::CreateDirectory($tmp)
 function Test($ok,[string]$name){if(!$ok){throw ("FAIL: "+$name)};Write-Output ("PASS: "+$name)}
 function Call([string]$method,[object[]]$argv){for($i=0;$i -lt $argv.Length;$i++){$argv[$i]=$argv[$i].PSObject.BaseObject};return $wizard.GetMethod($method,$private[0]).Invoke($null,$argv)}
+# Exercise the exact pre-MSI decision used by the Install button. No network or registry calls.
+Add-Type -AssemblyName System.Windows.Forms
+$mustNotPrompt=[Func[string,bool]]{param($text) throw 'Unexpected shared-path prompt'}
+$accept=[Func[string,bool]]{param($text) $script:installQuestion=$text;return $true}
+$decline=[Func[string,bool]]{param($text) return $false}
+$noNetworkPrompt=[Func[string,System.Windows.Forms.DialogResult]]{param($text) throw 'Unexpected network prompt'}
+$skipNetwork=[Func[string,System.Windows.Forms.DialogResult]]{param($text) $script:networkQuestion=$text;return [System.Windows.Forms.DialogResult]::No}
+$cancelNetwork=[Func[string,System.Windows.Forms.DialogResult]]{param($text) return [System.Windows.Forms.DialogResult]::Cancel}
+$folder='B:\program\PC Buddy';$risk='B:\program'
+Test ((Call 'ChooseInstall' @($folder,'',$true,$mustNotPrompt,$noNetworkPrompt)).ToString() -ceq 'InstallWithRule') 'personal path, network selected: unchanged setup path'
+Test ((Call 'ChooseInstall' @($folder,'',$false,$mustNotPrompt,$noNetworkPrompt)).ToString() -ceq 'Install') 'personal path, network off: no firewall action'
+Test ((Call 'ChooseInstall' @($folder,$risk,$true,$decline,$noNetworkPrompt)).ToString() -ceq 'Back') 'declining shared path: back before LAN prompt, MSI or UAC'
+Test ((Call 'ChooseInstall' @($folder,$risk,$true,$accept,$skipNetwork)).ToString() -ceq 'InstallWithoutRequestedRule') 'shared path, no new LAN permission: still install in selected folder'
+Test ($script:installQuestion.Contains($folder) -and $script:installQuestion.Contains($risk)) 'location warning identifies actual destination and replaceable ancestor'
+Test ($script:networkQuestion.Contains(([IO.Path]::Combine($folder,'PocketPCRemote.exe'))) -and $script:networkQuestion -match '(подмен|замен)') 'separate network warning identifies exact EXE and replacement risk'
+Test ((Call 'ChooseInstall' @($folder,$risk,$true,$accept,$cancelNetwork)).ToString() -ceq 'Back') 'cancel at network prompt: back before MSI or UAC'
+$acceptNetwork=[Func[string,System.Windows.Forms.DialogResult]]{param($text) $script:networkQuestion=$text;return [System.Windows.Forms.DialogResult]::Yes}
+Test ((Call 'ChooseInstall' @($folder,$risk,$true,$accept,$acceptNetwork)).ToString() -ceq 'InstallWithRule') 'explicit yes at separate shared-path network prompt selects narrow-rule plan (no network calls performed)'
+$blocked=$false;try{$null=Call 'Firewall' @($folder)}catch{$blocked=$_.Exception.ToString().Contains('QA setup cannot change firewall rules')};Test $blocked 'test fixture cannot invoke elevated firewall operation'
+Test ((Call 'ChooseInstall' @($folder,$risk,$false,$accept,$noNetworkPrompt)).ToString() -ceq 'Install') 'shared path, network off, accept: ordinary install without network prompt'
+Test ((Call 'ChooseInstall' @($folder,$risk,$false,$decline,$noNetworkPrompt)).ToString() -ceq 'Back') 'shared path, network off, decline: no install'
 Test ((Call 'MsiResult' @(0)) -eq 0) 'MSI success classified'
 Test ((Call 'MsiResult' @(3010)) -eq 3010) 'MSI reboot classified separately'
 $rejected=$false;try{$null=Call 'MsiResult' @(1603)}catch{$rejected=$_.Exception.ToString().Contains('1603')};Test $rejected 'MSI failure remains failure'
@@ -46,6 +67,7 @@ Test ($xml.assembly.assemblyIdentity.version -eq ($version+'.0')) 'embedded mani
 Test ((Get-Content (Join-Path $Stage 'Property.idt') -Raw).Contains("ProductVersion"+[char]9+$version)) 'MSI package version matches build'
 Test (!(Test-Path (Join-Path $Stage 'RemoveFile.idt'))) 'no wildcard MSI RemoveFile records'
 $fw=Join-Path $PSScriptRoot '..\src\Firewall.ps1';$target=Join-Path $Stage 'PocketPCRemote.exe'
+$ExpectedSha256=(Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash
 # Mock every networking command and prevent fallback to automatic module imports.
 $PSModuleAutoLoadingPreference='None';$VerbosePreference='Continue'
 $allowed=@('Get-NetAdapter','Get-NetIPConfiguration','Get-NetConnectionProfile','Get-NetFirewallRule','Get-NetFirewallApplicationFilter','Get-NetFirewallAddressFilter','Get-NetFirewallPortFilter','Get-NetFirewallInterfaceFilter','Set-NetFirewallAddressFilter','New-NetFirewallRule')
@@ -70,3 +92,9 @@ $global:qafw_remotePort='Any';$global:qafw_bits=24;
 $global:qafw_group='Another App';& $fw;Test ($LASTEXITCODE -eq 1 -and $global:qafw_changes -eq 1 -and $global:qafw_creates -eq 0) 'foreign rule untouched'
 $global:qafw_group='PC Buddy LAN';$global:qafw_localIp='192.168.1.15';$global:qafw_remote='Any';& $fw;Test ($LASTEXITCODE -eq 1 -and $global:qafw_changes -eq 1) 'broad rule untouched'
 $global:qafw_profile='Public';$global:qafw_remote='192.168.1.0/24';$global:qafw_lookups=0;$global:qafw_legacyOnly=$true;& $fw;Test ($LASTEXITCODE -eq 12 -and $global:qafw_lookups -eq 0 -and $global:qafw_changes -eq 1 -and $global:qafw_creates -eq 0) 'Public + exact legacy rule makes zero rule reads/creates/changes'
+# Fresh private-network rule: mock captures the exact requested parameters, never altering Windows.
+function New-NetFirewallRule {param($PolicyStore,$Name,$DisplayName,$Group,$Direction,$Action,$Enabled,$Profile,$Program,$Protocol,$LocalPort,$LocalAddress,$RemoteAddress,$InterfaceAlias,$EdgeTraversalPolicy)
+ $global:qafw_creates++;$global:qafw_created=@{};foreach($k in $PSBoundParameters.Keys){$global:qafw_created[$k]=$PSBoundParameters[$k]}
+}
+$global:qafw_profile='Private';$global:qafw_legacyOnly=$true;$global:qafw_created=@{};& $fw;$created=$global:qafw_created
+Test ($LASTEXITCODE -eq 0 -and $global:qafw_creates -eq 1 -and $created.PolicyStore -ceq 'PersistentStore' -and $created.Group -ceq 'PC Buddy LAN' -and $created.Direction -ceq 'Inbound' -and $created.Action -ceq 'Allow' -and $created.Enabled -ceq 'True' -and $created.Profile -ceq 'Private' -and $created.Program -eq $target -and $created.Protocol -ceq 'TCP' -and $created.LocalPort -eq 47823 -and $created.LocalAddress -ceq '192.168.10.22' -and $created.RemoteAddress -ceq '192.168.10.0/24' -and $created.InterfaceAlias -ceq 'FixtureNIC' -and $created.EdgeTraversalPolicy -ceq 'Block') 'fresh rule remains limited to private local IPv4, subnet, NIC, exact executable and TCP 47823 (mock)'
