@@ -1,0 +1,34 @@
+plugins { id 'com.android.application'; id 'org.jetbrains.kotlin.android' }
+android {
+    namespace 'ru.pocketpc.remote'
+    compileSdk 35
+    buildToolsVersion '35.0.0'
+    defaultConfig {
+        def releaseBase = (project.findProperty('pcBuddyReleaseBase') ?: System.getenv('PC_BUDDY_RELEASE_BASE') ?: 'https://github.com/xurdeeh/pc-buddy/releases/latest/download/').toString().trim()
+        if (releaseBase && !(releaseBase ==~ /^https:\/\/[A-Za-z0-9.-]+\/[A-Za-z0-9_\/.\-]*\/$/)) throw new GradleException('pcBuddyReleaseBase must be a fixed HTTPS directory URL ending with a slash')
+        resValue 'string', 'pc_buddy_release_base', releaseBase
+        applicationId 'ru.pocketpc.remote'
+        minSdk 29
+        targetSdk 35
+        versionCode 4
+        versionName '1.2.1'
+    }
+    testOptions {
+        unitTests.includeAndroidResources = true
+        unitTests.all {
+            maxHeapSize = '1600m'
+            inputs.property 'withDryRun', System.getenv('POCKET_DRYRUN_EXE') ?: ''
+            inputs.property 'dryRunLoopback', System.getenv('POCKET_DRYRUN_LOOPBACK') ?: ''
+            if(System.getenv('POCKET_DRYRUN_EXE')) inputs.file(System.getenv('POCKET_DRYRUN_EXE'))
+            systemProperty 'robolectric.dependency.repo.url', 'https://repo.maven.apache.org/maven2'
+        }
+    }
+    compileOptions { sourceCompatibility JavaVersion.VERSION_1_8; targetCompatibility JavaVersion.VERSION_1_8 }
+    kotlinOptions { jvmTarget='1.8' }
+}
+dependencies {
+    implementation 'com.google.zxing:core:3.5.3'
+    testImplementation 'org.robolectric:robolectric:4.14.1'
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.json:json:20240303'
+}

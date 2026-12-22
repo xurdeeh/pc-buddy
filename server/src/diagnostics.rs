@@ -1,0 +1,131 @@
+//! End-to-end test: fresh keys in RAM, loopback only, no real control actions.
+use crate::{api, identity, server};
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::{client::conn::http1, Method, Request};
+use hyper_util::rt::TokioIo;
+use serde_json::{json, Value};
+use std::{
+    net::{Ipv4Addr, SocketAddr, TcpListener},
+    sync::Arc,
+    time::Duration,
+};
+use tokio_rustls::{
+    rustls::{
+        self,
+        pki_types::{CertificateDer, ServerName},
+    },
+    TlsConnector,
+};
+
+async fn send(
+    addr: SocketAddr,
+    cert: &[u8],
+    host: Ipv4Addr,
+    token: &str,
+    path: &str,
+    body: Option<Value>,
+) -> Result<(u16, Value), String> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(cert.to_vec()))
+        .map_err(|_| "test certificate")?;
+    let c = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .map_err(|_| "test TLS configuration")?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    let tcp = tokio::net::TcpStream::connect(addr)
+        .await
+        .map_err(|_| "test socket")?;
+    let socket = TlsConnector::from(Arc::new(c))
+        .connect(ServerName::IpAddress(host.into()), tcp)
+        .await
+        .map_err(|_| "test TLS verification")?;
+    let (mut client, conn) = http1::handshake(TokioIo::new(socket))
+        .await
+        .map_err(|_| "test HTTP")?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let method = if body.is_some() {
+        Method::POST
+    } else {
+        Method::GET
+    };
+    let mut b = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", addr.to_string())
+        .header("connection", "close");
+    if !token.is_empty() {
+        b = b.header("authorization", format!("Bearer {token}"))
+    }
+    if body.is_some() {
+        b = b.header("content-type", "application/json")
+    }
+    let r = b
+        .body(Full::new(Bytes::from(
+            body.map(|v| v.to_string()).unwrap_or_default(),
+        )))
+        .map_err(|_| "test request")?;
+    let res = tokio::time::timeout(Duration::from_secs(8), client.send_request(r))
+        .await
+        .map_err(|_| "HTTP timeout")?
+        .map_err(|_| "HTTP test request failed")?;
+    let status = res.status().as_u16();
+    let data = res
+        .into_body()
+        .collect()
+        .await
+        .map_err(|_| "test response")?
+        .to_bytes();
+    Ok((
+        status,
+        serde_json::from_slice(&data).map_err(|_| "test JSON")?,
+    ))
+}
+fn check(b: bool, n: &str) -> Result<(), String> {
+    if b {
+        Ok(())
+    } else {
+        Err(format!("Проверка не прошла: {n}"))
+    }
+}
+pub fn run() -> Result<String, String> {
+    crate::pair_ui::self_test()?;
+    let rt = server::runtime()?;
+    rt.block_on(async{
+  let host=Ipv4Addr::LOCALHOST;let id=identity::fresh(host)?;let other=identity::fresh(host)?;let sock=TcpListener::bind((host,0)).map_err(|_|"test bind")?;let addr=sock.local_addr().map_err(|_|"test address")?;
+  let (stop,rx)=tokio::sync::oneshot::channel();let task=tokio::spawn(server::serve(sock,server::Origin::TestLoop,server::tls(&id)?,api::Api::new(&id.token,api::Mode::DryRun),rx));
+  check(send(addr,&other.cert,host,&id.token,"/api/status",None).await.is_err(),"unknown TLS certificate")?;
+  check(send(addr,&id.cert,Ipv4Addr::new(127,0,0,2),&id.token,"/api/status",None).await.is_err(),"wrong SAN")?;
+  let req=|p:&'static str,body|send(addr,&id.cert,host,&id.token,p,body);
+  check(send(addr,&id.cert,host,"","/api/status",None).await?.0==401,"missing token")?;
+  check(send(addr,&id.cert,host,"deliberately-not-a-token","/api/status",None).await?.0==401,"invalid token")?;
+  let (s,v)=req("/api/status",None).await?;check(s==200&&v["ram_total_bytes"].as_u64().unwrap_or(0)>0&&v["ram_used_bytes"].as_u64().unwrap_or(0)>0&&v["apps"].as_array().is_some_and(|x|x.len()==2),"real status")?;
+  tokio::time::sleep(Duration::from_millis(2200)).await;let (s,v)=req("/api/status",None).await?;check(s==200&&v["cpu_percent"].as_f64().is_some_and(|p|(0.0..=100.0).contains(&p)),"sampled CPU utilization")?;
+  check(req("/api/unknown",None).await?.0==404,"unknown route")?;
+  check(req("/api/volume",Some(json!({"percent":101}))).await?.0==400,"volume range")?;
+  check(req("/api/volume",Some(json!({"percent":23,"muted":true}))).await?.0==400,"ambiguous volume")?;
+  check(req("/api/volume",Some(json!({"percent":23}))).await?.0==200,"dry volume")?;
+  check(req("/api/volume",Some(json!({"muted":true}))).await?.0==200,"dry mute")?;
+  check(req("/api/launch",Some(json!({"id":"not-allowed"}))).await?.0==400,"application allowlist")?;
+  check(req("/api/launch",Some(json!({"id":"calculator"}))).await?.0==200,"dry application")?;
+  for action in ["lock","shutdown"]{let (s,v)=req("/api/action/prepare",Some(json!({"action":action}))).await?;check(s==200,"prepare")?;
+   let c=v["challenge"].as_str().ok_or("missing challenge")?;check(c.len()==48&&v["expires_in"]==30,"challenge schema")?;
+   let f=json!({"action":action,"challenge":c});
+   check(req("/api/action/confirm",Some(f.clone())).await?.0==200,"dry confirmation")?;
+   check(req("/api/action/confirm",Some(f)).await?.0==409,"single-use")?;
+  }
+  let _=stop.send(());task.await.map_err(|_|"test worker")??;
+  Ok(format!("Pocket PC Remote {} — OK\r\nTLS 1.3, незнакомый сертификат и неверный SAN отклонены; токен обязателен. Проверены допустимые ID, формат JSON, пробные звук/приложения/подтверждение действий и повторное использование подтверждения. Никакие действия не выполнены.\r\nСистемный опрос: {}\r\nПроверка нативного окна и тестового QR завершена.\r\n",env!("CARGO_PKG_VERSION"),v))
+ })
+}
+
+include!("resource_benchmark.rs");
+pub fn benchmark() -> Result<String, String> {
+    resource_benchmark::measure()
+}

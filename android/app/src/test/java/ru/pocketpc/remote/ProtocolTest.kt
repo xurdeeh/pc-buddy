@@ -1,0 +1,100 @@
+package ru.pocketpc.remote
+
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Assume.assumeTrue
+import org.junit.Test
+import java.net.URL
+import java.net.Proxy
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.security.cert.Certificate
+import java.security.cert.CertificateFactory
+import java.security.cert.X509Certificate
+import java.security.MessageDigest
+import javax.net.ssl.HttpsURLConnection
+import java.util.Base64
+
+class ProtocolTest {
+    private fun code(url:String,sha:String="a".repeat(64),token:String="b".repeat(64))="pcr1:"+Base64.getUrlEncoder().withoutPadding().encodeToString(JSONObject().put("url",url).put("sha256",sha).put("token",token).toString().toByteArray())
+    private val good="https://192.168.58.12:47823"
+    @Test fun acceptsLocalExplicitAddresses(){for(h in listOf("10.0.0.1","172.16.0.1","172.31.0.244","192.168.58.12")) assertEquals(h,Pairing.parse(code("https://"+h+":47823")).host)}
+    @Test fun rejectsUnsafeOriginsAndInvalidCredentials(){
+        for(x in listOf("http://192.168.1.1:47823","https://8.8.8.8:47823","https://127.0.0.1:47823","https://192.168.1.1.nip.io:47823","https://172.32.0.1:47823","https://u@192.168.1.1:47823",good+"/",good+"?k=secret",good+"#x","https://192.168.1.258:33","https://192.168.001.001:33","https://192.168.1.1:0","https://192.168.1.1:65536")){
+            assertTrue(x,runCatching{Pairing.parse(code(x))}.isFailure)
+        }
+        assertTrue(runCatching{Pairing.parse(code(good,token="abc"))}.isFailure)
+        assertTrue(runCatching{Pairing.parse("pcr1:bad%")}.isFailure)
+        assertFalse(Pairing.parse(code(good)).toString().contains("b".repeat(64)))
+    }
+    private fun cert():X509Certificate=javaClass.getResourceAsStream("/local-test.cer").use{CertificateFactory.getInstance("X.509").generateCertificate(it) as X509Certificate}
+    @Test fun requiresExactPinnedLeafAndExactIpSan(){
+        val cert=cert();val hex=MessageDigest.getInstance("SHA-256").digest(cert.encoded).joinToString(""){"%02x".format(it)}
+        PinTrust(Pairing.parse(code(good,hex))).checkServerTrusted(arrayOf(cert),"RSA")
+        assertTrue(runCatching{PinTrust(Pairing.parse(code(good))).checkServerTrusted(arrayOf(cert),"RSA")}.isFailure)
+        assertTrue(runCatching{PinTrust(Pairing.parse(code("https://192.168.58.13:47823",hex))).checkServerTrusted(arrayOf(cert),"RSA")}.isFailure)
+    }
+    private class Fake(u:URL,val result:Int,val resp:String):HttpsURLConnection(u){
+        val posted=ByteArrayOutputStream()
+        override fun getResponseCode()=result;override fun getInputStream()=ByteArrayInputStream(resp.toByteArray())
+        override fun getOutputStream()=posted;override fun connect(){};override fun disconnect(){};override fun usingProxy()=false
+        override fun getCipherSuite()="TLS";override fun getLocalCertificates():Array<Certificate>?=null
+        override fun getServerCertificates():Array<Certificate> = emptyArray()
+    }
+    @Test fun noRedirectAndNoAuthInUrl(){
+        var single:Fake?=null;var count=0
+        val api=RemoteApi(Pairing.parse(code(good))){u->count++;Fake(u,302,"{}").also{single=it}}
+        val e=runCatching{api.status()}.exceptionOrNull() as HttpFailure
+        assertEquals(302,e.status);assertEquals(1,count);assertFalse(single!!.instanceFollowRedirects)
+        assertEquals(good+"/api/status",single!!.url.toString());assertEquals("Bearer "+"b".repeat(64),single!!.getRequestProperty("Authorization"))
+    }
+    @Test fun updateUsesFixedAuthenticatedPathsAndVerifiesEveryByte(){
+        val endpoints=mutableListOf<Fake>();val digest="ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        val api=RemoteApi(Pairing.parse(code(good))){u->
+            val content=if(u.path=="/api/update/android")JSONObject().put("ok",true).put("version","1.2.1").put("version_code",4).put("sha256",digest).put("size",3L).toString() else "abc"
+            Fake(u,200,content).also{endpoints+=it}
+        }
+        val info=api.updateInfo(); val dest=java.io.File.createTempFile("verified-release-",".apk")
+        try{api.downloadUpdate(info,dest);assertEquals("abc",dest.readText());assertEquals(listOf("/api/update/android","/api/update/android/apk"),endpoints.map{it.url.path});for(e in endpoints){assertFalse(e.instanceFollowRedirects);assertEquals("Bearer "+"b".repeat(64),e.getRequestProperty("Authorization"))}}finally{dest.delete()}
+    }
+    @Test fun postsOnlyExplicitSafeOperation(){
+        val calls=mutableListOf<Fake>();val api=RemoteApi(Pairing.parse(code(good))){u-> Fake(u,200,JSONObject().put("ok",true).put("challenge","c".repeat(48)).toString()).also{calls+=it} }
+        assertTrue(runCatching{api.launch("../anything")}.isFailure);assertTrue(calls.isEmpty())
+        val challenge=api.prepare("lock");assertEquals(1,calls.size);assertEquals("/api/action/prepare",calls[0].url.path)
+        api.confirm("lock",challenge);assertEquals(2,calls.size);assertEquals("/api/action/confirm",calls[1].url.path)
+        api.volume(73);val posted=JSONObject(calls.last().posted.toString("UTF-8"));assertEquals(73,posted.getInt("percent"));assertEquals(1,posted.length())
+    }
+    @Test fun optionalReadOnlyLiveBackend(){
+        val exe=System.getenv("POCKET_DRYRUN_EXE");assumeTrue(!exe.isNullOrBlank())
+        val proc=ProcessBuilder(exe!!,"--integration-dry-run").start()
+        try {
+            val reader=proc.inputStream.bufferedReader()
+            val until=System.nanoTime()+java.util.concurrent.TimeUnit.SECONDS.toNanos(12)
+            while(!reader.ready() && proc.isAlive && System.nanoTime()<until)Thread.sleep(40)
+            assertTrue("No dry-run handshake",reader.ready())
+            val p=Pairing.parse(reader.readLine())
+            // 1.1 fixture listens on loopback only. Cert has both the real private address
+            // and 127.0.0.1 in its IP SAN; neither production checks nor JSSE host verification are disabled.
+            val loop=System.getenv("POCKET_DRYRUN_LOOPBACK")=="1"
+            val open:(URL)->HttpsURLConnection={u->
+                val destination=if(loop)URL("https","127.0.0.1",u.port,u.file) else u
+                destination.openConnection(Proxy.NO_PROXY) as HttpsURLConnection
+            }
+            val api=RemoteApi(p,open)
+            val j=api.status()
+            assertTrue(j.getBoolean("ok"));assertTrue(j.getString("pc_name").isNotBlank());assertTrue(j.has("cpu_percent"));assertTrue(j.has("gpu_percent"));assertTrue(j.has("apps"))
+            if(j.optString("server_version").let{it.startsWith("1.1")||it.startsWith("1.2")}){
+                assertTrue(j.has("wake_mac"));assertTrue(j.has("wake_broadcast"))
+                if(!j.isNull("wake_mac")){
+                    assertNotNull(Wake.macOrNull(j.getString("wake_mac")))
+                    assertTrue(Pairing.isPrivateIPv4(j.getString("wake_broadcast")))
+                    assertTrue("Authenticated MAC does not match local invite",Wake.macOrNull(j.getString("wake_mac"))==p.wakeMac)
+                    assertTrue("Authenticated subnet does not match local invite",j.getString("wake_broadcast")==p.wakeBroadcast)
+                }
+            }
+            val wrong=Pairing.parse(code(p.origin,sha="a".repeat(64),token=p.token))
+            val invalid=RemoteApi(wrong,open)
+            assertTrue("Wrong pin must fail TLS",runCatching{invalid.status()}.exceptionOrNull() is javax.net.ssl.SSLException)
+        }finally{proc.destroy();if(!proc.waitFor(2,java.util.concurrent.TimeUnit.SECONDS)){proc.destroyForcibly();proc.waitFor(2,java.util.concurrent.TimeUnit.SECONDS)}}
+    }
+}

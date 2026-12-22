@@ -1,0 +1,356 @@
+package ru.pocketpc.remote
+
+import android.Manifest
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.res.ColorStateList
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.text.InputType
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
+import android.widget.*
+import org.json.JSONObject
+import java.util.Locale
+import java.util.concurrent.Executors
+import javax.net.ssl.SSLException
+
+class MainActivity:Activity() {
+    private val bg=Signal.bg; private val panel=Signal.tile; private val accent=Signal.soft; private val fg=Signal.fg
+    private val muted=Signal.muted; private val warn=Signal.red; private val line=Signal.border
+    private lateinit var face:SignalFace;private lateinit var emotion:TextView;private lateinit var dot:TextView
+    private lateinit var updateBanner:Button;private lateinit var extra:LinearLayout;private val meters=HashMap<String,SignalMeter>()
+    private val updateWorker=Executors.newSingleThreadExecutor()
+    private var globalRunning=false;private var globalAgainAt=0L;private var updateRunning=false;private var checkedPin:String?=null;private var checkAgainAt=0L;private var pendingInfo:UpdateInfo?=null
+    private val worker=Executors.newSingleThreadExecutor(); private val handler=Handler(Looper.getMainLooper())
+    private var epoch=0; private var active=false; private var busy=false; private var dragging=false
+    private var connected=false; private var snapshot:JSONObject?=null
+    private var api:RemoteApi?=null; private var currentPair:Pairing?=null; private lateinit var vault:Vault
+    private var wakingUntil=0L; private var nextWake=0L
+    // Replaced only in the native UI test so tapping the real button sends no datagram.
+    internal var wakeTransport:(android.content.Context,Pairing)->Unit = ::sendWake
+    private lateinit var wakeCard:LinearLayout; private lateinit var wakeButton:Button
+    private lateinit var wakeHint:TextView; private lateinit var wakeSettings:Button
+    private fun now()=android.os.SystemClock.elapsedRealtime()
+    private lateinit var page:LinearLayout; private lateinit var title:TextView; private lateinit var badge:TextView
+    private lateinit var status:TextView; private lateinit var errorText:TextView; private lateinit var secret:EditText
+    private lateinit var connButton:Button; private lateinit var retryTop:Button; private lateinit var refresh:Button
+    private lateinit var volume:SeekBar; private lateinit var volLabel:TextView; private lateinit var mute:Button
+    private lateinit var appBox:LinearLayout; private lateinit var lock:Button; private lateinit var shutdown:Button
+    private var appIds=listOf<Pair<String,String>>(); private val fields=HashMap<String,TextView>()
+    private var confirmDialog:AlertDialog?=null; private var scanned:String?=null
+    override fun onCreate(saved:Bundle?) {
+        super.onCreate(saved); window.statusBarColor=bg; window.navigationBarColor=bg
+        vault=Vault(this); val savedPair=runCatching {vault.load()?.let{Pairing.parse(it)}}.getOrNull()
+        runCatching{GlobalRelease.schedule(this)}
+        if(savedPair!=null){currentPair=savedPair;api=localApi(this,savedPair); dashboard()}else pairing()
+    }
+    override fun onResume(){super.onResume();active=true;acceptReady(GlobalRelease.cached(this));checkPublic(false); if(api!=null){offline("Подключаемся к компьютеру…",false);poll()}else if(::connButton.isInitialized)connButton.isEnabled=true}
+    override fun onPause(){active=false;epoch++;busy=false;dragging=false;handler.removeCallbacksAndMessages(null);confirmDialog?.dismiss();confirmDialog=null;super.onPause()}
+    override fun onPostResume(){super.onPostResume();scanned?.let{scanned=null;connect(it)}}
+    override fun onDestroy(){worker.shutdownNow();updateWorker.shutdownNow();super.onDestroy()}
+    private fun d(n:Int)=(n*resources.displayMetrics.density+0.5f).toInt()
+    private fun shape(color:Int,r:Int=16,stroke:Int=0)=GradientDrawable().apply{setColor(color);cornerRadius=d(r).toFloat();if(stroke!=0)setStroke(d(1),stroke)}
+    private fun text(s:String,size:Int,c:Int=fg,bold:Boolean=false)=TextView(this).apply{
+        text=s;textSize=size.toFloat();setTextColor(c);includeFontPadding=false
+        typeface=if(bold)Typeface.create("sans-serif-medium",Typeface.NORMAL) else Typeface.create("sans-serif",Typeface.NORMAL)
+    }
+    private fun column()=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL}
+    private fun row()=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL}
+    private fun space(p:LinearLayout,n:Int=12){p.addView(View(this),LinearLayout.LayoutParams(1,d(n)))}
+    private fun gap(p:LinearLayout,n:Int=10){p.addView(View(this),LinearLayout.LayoutParams(d(n),1))}
+    private fun weighted(p:LinearLayout,v:View){p.addView(v,LinearLayout.LayoutParams(0,-2,1f))}
+    private fun card(p:LinearLayout=page):LinearLayout=column().apply{background=shape(panel,16,line);setPadding(d(17),d(16),d(17),d(16));p.addView(this,LinearLayout.LayoutParams(-1,-2))}
+    private fun button(s:String,strong:Boolean=false,danger:Boolean=false,fn:()->Unit)=Button(this).apply{
+        text=s;isAllCaps=false;minWidth=0;minimumWidth=0;setTextSize(15f)
+        minHeight=d(48);minimumHeight=d(48);setPadding(d(12),d(8),d(12),d(8))
+        val inside=if(strong)Color.rgb(32,23,52) else panel
+        background=android.graphics.drawable.RippleDrawable(ColorStateList.valueOf(0x446A57AF),if(strong)Signal.surface(context,14f,inside,true) else shape(inside,14,line),null)
+        val ink=if(strong)accent else fg
+        setTextColor(ColorStateList(arrayOf(intArrayOf(-android.R.attr.state_enabled),intArrayOf()),intArrayOf(muted,ink)))
+        setOnClickListener{fn()}
+    }
+    private fun section(s:String){space(page,22);page.addView(text(s,12,muted,true).apply{letterSpacing=.10f});space(page,9)}
+    private fun base(){
+        val scroll=ScrollView(this).apply{setBackgroundColor(bg);isFillViewport=true;clipToPadding=false}
+        scroll.setOnApplyWindowInsetsListener {v,i->
+            @Suppress("DEPRECATION")
+            v.setPadding(i.systemWindowInsetLeft,i.systemWindowInsetTop,i.systemWindowInsetRight,i.systemWindowInsetBottom); i
+        }
+        page=column().apply{setPadding(d(20),d(22),d(20),d(30));isFocusableInTouchMode=true}
+        scroll.addView(page);setContentView(scroll)
+    }
+    private fun eyebrow(s:String)=text(s,12,accent,true).apply{letterSpacing=.12f}
+    private fun pairing(){
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE);base();page.addView(eyebrow(getString(R.string.app_name)))
+        space(page,12);page.addView(text("Пульт для телефона",32,fg,true));space(page,7)
+        page.addView(text("Компьютер под рукой",19,muted));space(page,26)
+        val c=card();c.addView(text("Подключить компьютер",21,fg,true));space(c,9)
+        c.addView(text("Подключи телефон к домашнему Wi-Fi и открой приглашение в программе на ПК.",15,muted))
+        space(c,18);c.addView(button("Сканировать QR-код",true){scan()})
+        section("ИЛИ ВВЕДИ КОД");secret=EditText(this).apply{
+            setSingleLine(true);hint="pcr1:…";inputType=InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            importantForAutofill=View.IMPORTANT_FOR_AUTOFILL_NO;isSaveEnabled=false;setTextColor(fg);setHintTextColor(muted);textSize=16f
+            background=shape(panel,12,line);setPadding(d(14),d(14),d(14),d(14))
+        }
+        page.addView(secret);space(page,10);connButton=button("Подключиться"){connect(secret.text.toString())}
+        page.addView(connButton);space(page,12);errorText=text("",14,warn);errorText.accessibilityLiveRegion=View.ACCESSIBILITY_LIVE_REGION_POLITE;page.addView(errorText)
+        space(page,16);updateBanner=button("Установить обновление",true){installReady()};page.addView(updateBanner);renderUpdate()
+        page.addView(button("Проверить обновления приложения"){checkPublic(true)})
+        space(page,20);page.addView(text("Только локальная сеть. Не пересылай код: он даёт доступ к пульту.",13,muted))
+    }
+    private fun scan(){if(checkSelfPermission(Manifest.permission.CAMERA)!=PackageManager.PERMISSION_GRANTED)requestPermissions(arrayOf(Manifest.permission.CAMERA),701) else startActivityForResult(Intent(this,QrActivity::class.java),702)}
+    override fun onRequestPermissionsResult(code:Int,permissions:Array<String>,grants:IntArray){super.onRequestPermissionsResult(code,permissions,grants); if(code==701){if(grants.firstOrNull()==PackageManager.PERMISSION_GRANTED)startActivityForResult(Intent(this,QrActivity::class.java),702)else errorText.text="Без камеры можно вставить код вручную."}}
+    @Deprecated("Platform API for a dependency-free native Activity")
+    override fun onActivityResult(req:Int,result:Int,data:Intent?){super.onActivityResult(req,result,data)
+        if(req==702 && result==RESULT_OK){val code=data?.getStringExtra("pair")?:return;secret.setText(code);scanned=code;if(active){scanned=null;connect(code)}}
+    }
+    private fun report(t:Throwable):String=when(t){
+        is WrongWakeSubnet->"Это не сохранённая сеть ПК. Подключись к своему домашнему Wi-Fi."
+        is WifiUnavailable->"Подключись к домашнему Wi-Fi, не гостевому. Если включён VPN, разреши локальную сеть или исключи из VPN только «"+getString(R.string.app_name)+"»."
+        is SSLException->"Не удалось подтвердить сертификат ПК. Проверь время и получи новое приглашение на компьютере."
+        is HttpFailure->when(t.status){401,403->"Пара не авторизована. Подключи ПК заново.";409->"Подтверждение истекло. Начни действие заново.";429->"Слишком много запросов. Подожди немного.";in 300..399->"ПК вернул перенаправление. Запрос остановлен.";else->"Сервер отклонил запрос (код "+t.status+")."}
+        is java.io.IOException->"ПК недоступен. Проверь домашний Wi-Fi и программу на ПК. Если включён VPN, разреши локальную сеть или исключи из VPN только «"+getString(R.string.app_name)+"»."
+        else->"Не удалось прочитать ответ или сохранить пару. Проверь версию программы на ПК."
+    }
+    private fun <T> job(work:()->T,done:(T)->Unit,fail:(Throwable)->Unit){
+        val e=epoch; worker.execute{val r=runCatching(work);handler.post{if(!isDestroyed && e==epoch && active)r.fold(done,fail)}}
+    }
+    private fun connect(code:String){
+        if(busy)return
+        val p=try{Pairing.parse(code)}catch(t:Exception){errorText.text=t.message?:"Неверное приглашение.";return}
+        busy=true;connButton.isEnabled=false;errorText.setTextColor(muted);errorText.text="Проверяем защищённое соединение…"
+        // Do not treat extra QR fields as authenticated. Learn the Ethernet MAC from the pinned status,
+        // or, on legacy servers, from a separate explicit entry by the owner after pairing.
+        val fresh=p.withWake(null,null);val remote=localApi(this,fresh)
+        job({remote.status()},{s->
+            try{vault.save(fresh.invitation());currentPair=fresh;wakingUntil=0L;nextWake=0L;secret.text.clear();api=remote;busy=false;dashboard();update(s);schedule()}catch(t:Exception){busy=false;connButton.isEnabled=true;errorText.text=report(t)}
+        },{t->busy=false;connButton.isEnabled=true;errorText.setTextColor(warn);errorText.text=report(t)})
+    }
+    private fun dashboard(){
+        window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE);base();fields.clear();appIds=emptyList()
+        meters.clear();page.addView(eyebrow(getString(R.string.app_name)));space(page,5)
+        val header=row();title=text("Домашний ПК",29,fg,true);weighted(header,title);page.addView(header);space(page,14)
+        val capsule=row().apply{setPadding(d(12),d(4),d(12),d(4));background=Signal.surface(context,28f,Color.rgb(11,12,22),true)}
+        face=SignalFace(this);capsule.addView(face,LinearLayout.LayoutParams(d(64),d(40)));gap(capsule,10)
+        val separator=View(this).apply{setBackgroundColor(line)};capsule.addView(separator,LinearLayout.LayoutParams(d(1),d(22)));gap(capsule,10)
+        emotion=text("Подключаемся",15,fg,true);weighted(capsule,emotion)
+        dot=text("●",11,Signal.green);capsule.addView(dot);gap(capsule,5)
+        badge=text("В сети",12,muted);badge.accessibilityLiveRegion=View.ACCESSIBILITY_LIVE_REGION_POLITE;capsule.addView(badge);page.addView(capsule)
+        status=text("",13,muted);status.setPadding(0,d(9),0,d(4));page.addView(status)
+        retryTop=button("Повторить подключение"){handler.removeCallbacks(poller);poll()};page.addView(retryTop);retryTop.visibility=View.GONE
+        updateBanner=button("Установить обновление",true){installReady()};page.addView(updateBanner);updateBanner.visibility=View.GONE
+        wakeCard=card();wakeCard.addView(eyebrow("WAKE-ON-LAN"));space(wakeCard,6)
+        wakeHint=text("",14,muted);wakeCard.addView(wakeHint);space(wakeCard,12)
+        wakeButton=button("Включить ПК",true){if(currentPair?.wakeMac==null)configureWake() else wake()}
+        wakeCard.addView(wakeButton);val wakeLayout=wakeCard.layoutParams as LinearLayout.LayoutParams;wakeLayout.topMargin=d(12);wakeCard.layoutParams=wakeLayout
+        space(page,18);metricRow("ЦП","cpu","ГП","gpu")
+        space(page,9);metricRow("ОЗУ","ram","VRAM","vram")
+        space(page,20);page.addView(View(this).apply{setBackgroundColor(line)},LinearLayout.LayoutParams(-1,d(1)));space(page,16)
+        val sound=column();page.addView(sound);val vr=row();weighted(vr,text("Громкость",17,fg,true));volLabel=text("—",17,accent,true);vr.addView(volLabel);sound.addView(vr)
+        volume=SeekBar(this).apply{max=100;contentDescription="Громкость ПК";progressTintList=ColorStateList.valueOf(Signal.purple);progressBackgroundTintList=ColorStateList.valueOf(line);thumbTintList=ColorStateList.valueOf(accent)
+            setOnSeekBarChangeListener(object:SeekBar.OnSeekBarChangeListener{
+                override fun onProgressChanged(sb:SeekBar?,v:Int,user:Boolean){if(user)volLabel.text=v.toString()+"%"}
+                override fun onStartTrackingTouch(sb:SeekBar?){dragging=true}
+                override fun onStopTrackingTouch(sb:SeekBar?){dragging=false;val v=progress;command({it.volume(v)},"Громкость изменена")}
+            })}
+        sound.addView(volume,LinearLayout.LayoutParams(-1,d(42)))
+        space(page,12);lock=button("Заблокировать",true){prepare("lock")};shutdown=button("Выключить",danger=true){prepare("shutdown")}
+        for((b,id) in listOf(lock to android.R.drawable.ic_lock_lock,shutdown to android.R.drawable.ic_lock_power_off)){
+            val glyph=getDrawable(id)?.mutate();glyph?.setTint(if(b===lock)accent else fg);glyph?.setBounds(0,0,d(18),d(18))
+            b.setCompoundDrawablesRelative(glyph,null,null,null);b.compoundDrawablePadding=d(6)
+        }
+        page.addView(lock);space(page,8);page.addView(shutdown)
+        space(page,15);extra=column()
+        val more=button("Дополнительно  ▾"){}
+        more.setOnClickListener{val open=extra.visibility!=View.VISIBLE;extra.visibility=if(open)View.VISIBLE else View.GONE;more.text=if(open)"Свернуть  ▴" else "Дополнительно  ▾"}
+        page.addView(more);page.addView(extra);extra.visibility=View.GONE;space(extra,10)
+        mute=button("Выключить звук"){val now=snapshot?.opt("muted") as? Boolean;if(now!=null)command({it.mute(!now)},if(now)"Звук включён" else "Звук выключен")};extra.addView(mute)
+        space(extra,8);appBox=column();extra.addView(appBox)
+        wakeSettings=button("Настроить включение"){configureWake()};extra.addView(wakeSettings);space(extra,8)
+        extra.addView(button("Проверить обновления приложения"){if(GlobalRelease.configured(this))checkPublic(true) else checkUpdate(true)});space(extra,8)
+        if(GlobalRelease.configured(this)){extra.addView(button("Проверить обновление с ПК"){checkUpdate(true)});space(extra,8)}
+        val footer=row();refresh=button("Обновить данные"){handler.removeCallbacks(poller);poll()};weighted(footer,refresh);gap(footer)
+        weighted(footer,button("Забыть ПК"){AlertDialog.Builder(this).setTitle("Забыть этот ПК?").setMessage("Для подключения понадобится код с компьютера.").setNegativeButton("Отмена",null).setPositiveButton("Забыть"){_,_-> epoch++;handler.removeCallbacksAndMessages(null);api=null;currentPair=null;checkedPin=null;pendingInfo=GlobalRelease.cached(this);wakingUntil=0L;nextWake=0L;snapshot=null;connected=false;busy=false;vault.clear();pairing()}.show()});extra.addView(footer)
+        space(extra,12);extra.addView(text(getString(R.string.app_name)+" · "+packageManager.getPackageInfo(packageName,0).versionName,13,muted))
+        offline("Ждём ответ от ПК…",false)
+    }
+    private fun metricRow(a:String,ka:String,b:String,kb:String){
+        val r=row()
+        fun tile(label:String,k:String)=column().apply{background=shape(panel,16,line);setPadding(d(14),d(12),d(14),d(13))
+            addView(text(label,14,muted,true));space(this,8);val v=text("—",if(k=="cpu"||k=="gpu")32 else 24,fg,true);fields[k]=v;addView(v)
+            val detail=text("Нет данных",if(k=="cpu"||k=="gpu")18 else 14,if(k=="cpu"||k=="gpu")accent else muted,true);fields[k+"Hint"]=detail;addView(detail)
+            if(k=="ram"||k=="vram"){space(this,10);val m=SignalMeter(this@MainActivity);meters[k]=m;addView(m,LinearLayout.LayoutParams(-1,d(4)))}
+        }
+        weighted(r,tile(a,ka));gap(r,8);weighted(r,tile(b,kb));page.addView(r)
+    }
+    private fun n(j:JSONObject,k:String)= (j.opt(k) as? Number)?.toDouble()?.takeIf{it.isFinite()&&it>=0.0}
+    private fun f(v:Double)=String.format(Locale("ru","RU"),"%.1f",v)
+    private fun update(j:JSONObject){
+        connected=true;snapshot=j;wakingUntil=0L;nextWake=0L;learnWake(j);title.text=j.optString("pc_name").takeIf{it.isNotBlank()}?:"Домашний ПК"
+        val mood=moodFor(j);face.mood=mood;emotion.text=mood.title;emotion.setTextColor(if(mood==Mood.HOT)warn else fg);dot.setTextColor(Signal.green)
+        if(badge.text!="В сети")badge.text="В сети";retryTop.visibility=View.GONE;badge.setTextColor(muted);status.visibility=View.GONE
+        fun util(k:String){fields[k]?.text=n(j,k+"_percent")?.let{it.toInt().toString()+"%"}?:"—";fields[k+"Hint"]?.text=n(j,k+"_temp_c")?.let{it.toInt().toString()+" °C"}?:"Нет датчика"}
+        fun mem(k:String){val used=n(j,k+"_used_bytes");val total=n(j,k+"_total_bytes");fields[k]?.text=used?.let{f(it/1073741824)}?:"—";fields[k+"Hint"]?.text=total?.let{"из "+f(it/1073741824).removeSuffix(",0")+" ГиБ"}?:"Нет данных";meters[k]?.value=if(used!=null && total!=null && total>0)(used/total).toFloat() else 0f}
+        util("cpu");util("gpu");mem("ram");mem("vram")
+        val v=n(j,"volume_percent");if(!dragging){volLabel.text=v?.let{it.toInt().toString()+"%"}?:"—";volume.progress=v?.toInt()?:0}
+        val m=j.opt("muted") as? Boolean;mute.text=when(m){true->"Включить звук";false->"Выключить звук";null->"Звук недоступен"}
+        val arr=j.optJSONArray("apps");val newIds=mutableListOf<Pair<String,String>>()
+        if(arr!=null)for(i in 0 until arr.length()){val o=arr.optJSONObject(i)?:continue;val id=o.optString("id");if(id in setOf("calculator","notepad"))newIds.add(id to o.optString("name",id))}
+        if(newIds!=appIds || appBox.childCount==0){appIds=newIds;appBox.removeAllViews()
+            if(newIds.isEmpty())appBox.addView(text("Нет доступных приложений",14,muted))
+            for((id,name) in newIds){appBox.addView(button(name){command({it.launch(id)},"Команда запуска отправлена")});space(appBox,6)} }
+        enable();checkUpdate(false);checkPublic(false);renderUpdate()
+    }
+    private fun enable(){
+        val yes=connected&&!busy;volume.visibility=if(connected && snapshot?.opt("volume_percent") is Number)View.VISIBLE else View.GONE;volume.isEnabled=yes && snapshot?.opt("volume_percent") is Number;mute.isEnabled=yes && snapshot?.opt("muted") is Boolean
+        for(i in 0 until appBox.childCount)appBox.getChildAt(i).isEnabled=yes
+        shutdown.isEnabled=yes;lock.isEnabled=yes;refresh.isEnabled=!busy;retryTop.isEnabled=!busy
+        wakeCard.visibility=if(connected)View.GONE else View.VISIBLE
+        val hasMac=currentPair?.wakeMac!=null
+        wakeHint.text=when{wakingUntil>now()->"Сигнал отправлен. Ждём, пока загрузятся Windows и программа пульта."
+            hasMac->"Если компьютер спит или выключен, отправь сигнал по домашнему Wi-Fi."
+            else->"Для включения нужен MAC-адрес Ethernet на ПК. Его также можно получить при подключении к обновлённой программе Windows."}
+        wakeButton.text=if(!hasMac)"Указать MAC-адрес" else if(wakingUntil>now())"Отправить ещё раз" else "Включить ПК"
+        wakeButton.isEnabled=currentPair!=null&&!busy&&nextWake<=now()
+        wakeSettings.text=if(hasMac)"Настройки Wake-on-LAN" else "Настроить включение"
+        wakeSettings.isEnabled=currentPair!=null&&!busy
+    }
+    private fun offline(msg:String,error:Boolean=true){
+        connected=false;snapshot=null;face.mood=Mood.OFFLINE;emotion.text=if(error)"ПК недоступен" else "Ищем ПК";emotion.setTextColor(muted);dot.setTextColor(muted);meters.values.forEach{it.value=0f};status.visibility=View.VISIBLE;val label=if(wakingUntil>now())"Ожидаем ПК" else if(error)"Нет связи" else "Подключение";if(badge.text!=label)badge.text=label;retryTop.visibility=if(error)View.VISIBLE else View.GONE;badge.setTextColor(if(wakingUntil>now())accent else if(error)warn else muted);status.text=if(wakingUntil>now())"Проверяем, когда ПК ответит по защищённому соединению…" else msg
+        fields.forEach{(k,v)->v.text=if(k.endsWith("Hint"))"Нет данных" else "—"}
+        volLabel.text="—";volume.progress=0;mute.text="Звук недоступен";appIds=emptyList();appBox.removeAllViews();appBox.addView(text("Нет данных от ПК",14,muted));enable()
+    }
+    private fun acceptReady(candidate:UpdateInfo?){
+        val old=pendingInfo
+        if(old!=null && (!AppUpdate.ready(this,old).isFile || old.code<=AppUpdate.currentCode(this)))pendingInfo=null
+        if(candidate!=null && (pendingInfo?.code?:0L)<=candidate.code)pendingInfo=candidate
+        renderUpdate()
+    }
+    private fun checkPublic(manual:Boolean){
+        if(!GlobalRelease.configured(this)){if(manual)Toast.makeText(this,"Публичный канал пока не настроен. Обновление от сопряжённого ПК доступно в его панели.",Toast.LENGTH_LONG).show();return}
+        if(globalRunning || (!manual && now()<globalAgainAt))return
+        globalRunning=true;globalAgainAt=now()+3600000L
+        updateWorker.execute{val result=runCatching{GlobalRelease.check(applicationContext,manual)}
+            runOnUiThread{
+                globalRunning=false;if(isDestroyed)return@runOnUiThread
+                result.onSuccess{found->acceptReady(found)
+                    if(active && (manual||found!=null))Toast.makeText(this,if(found==null)"В публичном канале новой версии нет" else "Доступно обновление "+found.version,Toast.LENGTH_LONG).show()
+                }.onFailure{if(active && manual)Toast.makeText(this,"Не удалось проверить публичный канал. Проверьте интернет или попробуйте позже.",Toast.LENGTH_LONG).show()}
+            }
+        }
+    }
+    private fun renderUpdate(){
+        if(!::updateBanner.isInitialized)return
+        val p=pendingInfo
+        updateBanner.visibility=if(p!=null)View.VISIBLE else View.GONE
+        if(p!=null)updateBanner.text="Установить обновление "+p.version
+    }
+    private fun checkUpdate(manual:Boolean){
+        val a=api;val pair=currentPair
+        if(a==null || pair==null || !connected){if(manual)Toast.makeText(this,"Для проверки нужен подключённый ПК",Toast.LENGTH_SHORT).show();return}
+        if(updateRunning){if(manual)Toast.makeText(this,"Проверка уже идёт",Toast.LENGTH_SHORT).show();return}
+        val prefs=getSharedPreferences("update_checks",MODE_PRIVATE)
+        val stamp="last_"+pair.pin;val wall=System.currentTimeMillis();val elapsed=wall-prefs.getLong(stamp,0L)
+        if(!manual && ((checkedPin==pair.pin && now()<checkAgainAt) || elapsed in 0 until 24L*60*60*1000 && prefs.getLong("pending_"+pair.pin,0L)<=AppUpdate.currentCode(this)))return
+        checkedPin=pair.pin;checkAgainAt=now()+3600000L;updateRunning=true
+        updateWorker.execute {
+            val result=runCatching{
+                val info=try{a.updateInfo()}catch(e:HttpFailure){if(e.status==404)null else throw e}
+                if(info!=null && info.code>AppUpdate.currentCode(this)){AppUpdate.acquire(this,a,info);info}else null
+            }
+            runOnUiThread{
+                updateRunning=false
+                if(isDestroyed || currentPair?.pin!=pair.pin)return@runOnUiThread
+                result.onSuccess{found->
+                    checkAgainAt=now()+86400000L;acceptReady(found);prefs.edit().putLong(stamp,wall).putLong("pending_"+pair.pin,found?.code?:0L).apply();renderUpdate()
+                    if(active && (manual||found!=null))Toast.makeText(this,if(found==null)"Новой версии на ПК нет" else "Версия "+found.version+" готова к установке",Toast.LENGTH_LONG).show()
+                }.onFailure{
+                    if(active && manual)Toast.makeText(this,"Не удалось проверить обновление. Проверь подключение и пакет на ПК.",Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+    private fun installReady(){
+        val info=pendingInfo?:return
+        if(!packageManager.canRequestPackageInstalls()){
+            AlertDialog.Builder(this).setTitle("Разрешение Android").setMessage("Чтобы установить проверенное обновление, разрешите PC Buddy устанавливать приложения из этого источника. После возврата нажмите «Установить обновление» ещё раз.")
+                .setNegativeButton("Отмена",null).setPositiveButton("Открыть настройки"){_,_->runCatching{startActivity(Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,android.net.Uri.parse("package:"+packageName)))}.onFailure{Toast.makeText(this,"Откройте настройки установки приложений вручную.",Toast.LENGTH_LONG).show()}}.show();return
+        }
+        runCatching{startActivity(AppUpdate.installer(this,info))}.onFailure{Toast.makeText(this,"Установка недоступна. Проверьте обновления ещё раз.",Toast.LENGTH_LONG).show()}
+    }
+    private val poller=Runnable{poll()}
+    private fun schedule(){handler.removeCallbacks(poller);if(active&&api!=null)handler.postDelayed(poller,if(connected||wakingUntil>now())4000L else 6500L)}
+    private fun poll(){val a=api?:return;if(!active)return
+        if(busy||dragging){schedule();return}
+        // Polls and commands share a single worker. A successful poll never retries a command.
+        job({a.status()},{if(!busy){update(it)};schedule()},{if(!busy){if(it is SSLException||it is HttpFailure||it is WifiUnavailable)wakingUntil=0L;offline(report(it))};schedule()})
+    }
+    private fun command(fn:(RemoteApi)->JSONObject,msg:String){val a=api?:return;if(!connected||busy)return
+        busy=true;handler.removeCallbacks(poller);enable()
+        job({fn(a)},{busy=false;enable();Toast.makeText(this,msg,Toast.LENGTH_SHORT).show();poll()},{t->
+            busy=false;enable();status.visibility=View.VISIBLE;status.text=report(t)+(if(t is java.io.IOException)" Команда могла дойти; проверь ПК." else "");schedule()
+        })
+    }
+    private fun storeWake(next:Pairing):Boolean {
+        return try{vault.save(next.invitation());currentPair=next;true}catch(_:Exception){false}
+    }
+    private fun learnWake(j:JSONObject){
+        val p=currentPair?:return
+        if(!j.has("wake_mac"))return // Windows 1.0: retain explicit manual setting.
+        val mac=Wake.macOrNull(j.optString("wake_mac"))
+        val b=j.optString("wake_broadcast").takeIf{Pairing.isPrivateIPv4(it)}
+        if(mac!=null&&b!=null){
+            if(mac!=p.wakeMac||b!=p.wakeBroadcast||p.wakeManual)storeWake(p.withWake(mac,b))
+        }else if(!p.wakeManual&&p.wakeMac!=null)storeWake(p.withWake(null,null))
+    }
+    private fun configureWake(){
+        val p=currentPair?:return
+        if(p.wakeMac!=null&&!p.wakeManual){
+            AlertDialog.Builder(this).setTitle("Включение по сети").setMessage("Ethernet-адрес получен от подключённого ПК: "+p.wakeMac+". Когда компьютер не отвечает, сверху появится кнопка «Включить ПК».")
+                .setPositiveButton("Понятно",null).show();return
+        }
+        val box=column().apply{setPadding(d(22),d(8),d(22),0)}
+        box.addView(text("Введи физический адрес Ethernet именно этого ПК. Его можно найти в Windows: Параметры → Сеть и Интернет → Ethernet.",15,muted));space(box,12)
+        val field=EditText(this).apply{hint="AA:BB:CC:DD:EE:FF";setText(p.wakeMac?:"");isSingleLine=true;isSaveEnabled=false;importantForAutofill=View.IMPORTANT_FOR_AUTOFILL_NO;inputType=InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS}
+        box.addView(field)
+        val dlg=AlertDialog.Builder(this).setTitle("MAC-адрес Ethernet").setView(box).setNegativeButton("Отмена",null).setPositiveButton("Сохранить",null).create()
+        dlg.setOnShowListener{dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener{
+            val m=Wake.macOrNull(field.text.toString())
+            if(m==null)field.error="Нужен адрес Ethernet из шести пар, например 02:12:34:56:78:9A."
+            else if(currentPair?.pin!=p.pin){dlg.dismiss()}
+            else if(!storeWake(p.withWake(m,null,true)))field.error="Не удалось сохранить адрес в защищённом хранилище."
+            else {dlg.dismiss();enable();Toast.makeText(this,"Адрес сохранён. Сигнал не отправлялся.",Toast.LENGTH_SHORT).show()}
+        }};dlg.show()
+    }
+    private fun wake(){
+        val p=currentPair?:return
+        if(connected||busy||p.wakeMac==null||nextWake>now())return
+        busy=true;handler.removeCallbacks(poller);enable()
+        // Sending an explicit single datagram is never scheduled by the read-only polling loop.
+        job({wakeTransport(this,p)},{busy=false;nextWake=now()+12000;wakingUntil=now()+90000
+            offline("Сигнал отправлен",false);Toast.makeText(this,"Сигнал включения отправлен",Toast.LENGTH_SHORT).show();schedule()
+        },{t->busy=false;wakingUntil=0L;nextWake=now()+1500
+            offline(if(t is WifiUnavailable || t is WrongWakeSubnet)report(t) else "Сигнал не отправлен. Проверь домашний Wi-Fi и разрешение локальной сети в VPN.");schedule()
+        })
+    }
+    private fun prepare(action:String){val a=api?:return;if(!connected||busy)return;busy=true;handler.removeCallbacks(poller);enable()
+        job({a.prepare(action)},{challenge->showConfirm(action,challenge)}, {busy=false;enable();status.text=report(it);schedule()})
+    }
+    private fun showConfirm(action:String,challenge:String){
+            val off=action=="shutdown";val label=if(off)"Выключить" else "Заблокировать"
+            val dlg=AlertDialog.Builder(this).setTitle(label+" компьютер?").setMessage(if(off)"Несохранённая работа может быть потеряна. Подтверждение действует 30 секунд." else "Экран Windows будет заблокирован. Подтверждение действует 30 секунд.")
+                .setNegativeButton("Отмена",null).setPositiveButton(label,null).create()
+            confirmDialog=dlg;var confirmed=false
+            dlg.setOnShowListener{dlg.getButton(AlertDialog.BUTTON_POSITIVE).setTextColor(if(off)warn else accent);dlg.getButton(AlertDialog.BUTTON_NEGATIVE).setTextColor(muted);dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener{confirmed=true;dlg.dismiss();busy=false;command({it.confirm(action,challenge)},"Команда отправлена")}}
+            dlg.setOnDismissListener{confirmDialog=null;if(!confirmed){busy=false;enable();schedule()}}
+            dlg.show();handler.postDelayed({if(confirmDialog===dlg)dlg.dismiss()},30000L)
+    }
+}
