@@ -24,6 +24,10 @@ import javax.net.ssl.HttpsURLConnection
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk=[29,34])
 class Audit123ScreenTest {
+    @org.junit.Before fun excludeLiveFeedFromOfficialBuildFixtures(){
+        org.robolectric.RuntimeEnvironment.getApplication().getSharedPreferences("global_releases_v1",0)
+            .edit().putLong("last",System.currentTimeMillis()).commit()
+    }
     private fun field(a:MainActivity,key:String)=MainActivity::class.java.getDeclaredField(key).apply{isAccessible=true}
     private fun call(a:MainActivity,key:String,vararg args:Pair<Class<*>,Any>){
         MainActivity::class.java.getDeclaredMethod(key,*args.map{it.first}.toTypedArray()).apply{isAccessible=true}.invoke(a,*args.map{it.second}.toTypedArray())
@@ -63,11 +67,11 @@ class Audit123ScreenTest {
             testFiles.forEach{it.writeText("abc")}
             for(withFallback in listOf(false,true)){
                 lan.edit().putString("offer_"+p.pin,if(withFallback)lanInfo.json().toString() else null).commit()
-                GlobalRelease.saveOffer(pub,publicInfo,1)
+                GlobalRelease.saveOffer(pub,publicInfo,System.currentTimeMillis())
                 awaitUi{paints.visibility==View.VISIBLE && paints.text.endsWith(publicInfo.version)}
                 // Same publication operation as the JobService. Tap before allowing the UI observer
                 // to repaint. No pause/resume, no real APK launch and no silent fallback selection.
-                GlobalRelease.saveOffer(pub,null,2);paints.performClick()
+                GlobalRelease.saveOffer(pub,null,System.currentTimeMillis());paints.performClick()
                 awaitUi{if(withFallback)paints.visibility==View.VISIBLE && paints.text.endsWith(lanInfo.version) else paints.visibility==View.GONE}
                 val drained=CountDownLatch(1)
                 (field(a,"updateWorker").get(a) as java.util.concurrent.ExecutorService).execute{drained.countDown()}
@@ -75,12 +79,12 @@ class Audit123ScreenTest {
                 assertEquals(0,prepared.get());assertNull(org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog())
             }
             // Background withdrawal alone also removes the foreground banner without a tap.
-            lan.edit().remove("offer_"+p.pin).commit();GlobalRelease.saveOffer(pub,publicInfo,3)
-            awaitUi{paints.text.endsWith(publicInfo.version)};GlobalRelease.saveOffer(pub,null,4)
+            lan.edit().remove("offer_"+p.pin).commit();GlobalRelease.saveOffer(pub,publicInfo,System.currentTimeMillis())
+            awaitUi{paints.text.endsWith(publicInfo.version)};GlobalRelease.saveOffer(pub,null,System.currentTimeMillis())
             awaitUi{paints.visibility==View.GONE}
             // A job can also withdraw while file/package validation is in flight.
-            a.prepareInstaller={prepared.incrementAndGet();GlobalRelease.saveOffer(pub,null,6);null}
-            GlobalRelease.saveOffer(pub,publicInfo,5)
+            a.prepareInstaller={prepared.incrementAndGet();GlobalRelease.saveOffer(pub,null,System.currentTimeMillis());null}
+            GlobalRelease.saveOffer(pub,publicInfo,System.currentTimeMillis())
             awaitUi{paints.visibility==View.VISIBLE && paints.text.endsWith(publicInfo.version)}
             paints.performClick();awaitUi{paints.visibility==View.GONE && prepared.get()==1}
             assertNull(org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog())

@@ -30,13 +30,11 @@ async fn send(
     roots
         .add(CertificateDer::from(cert.to_vec()))
         .map_err(|_| "test certificate")?;
-    let c = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .map_err(|_| "test TLS configuration")?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let c = rustls::ClientConfig::builder_with_provider(server::tls_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|_| "test TLS configuration")?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     let tcp = tokio::net::TcpStream::connect(addr)
         .await
         .map_err(|_| "test socket")?;

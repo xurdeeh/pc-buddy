@@ -61,7 +61,7 @@ pub fn version(v: &str) -> Result<[u32; 3]> {
     Ok(a)
 }
 fn hex(s: &str) -> Result<Vec<u8>> {
-    if s.len() % 2 != 0
+    if !s.len().is_multiple_of(2)
         || !s
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -301,6 +301,10 @@ impl Source {
             Self::Online(c) => verify_env(&c.get("latest.json", 8192)?, &hex(PIN.trim())?),
         }
     }
+    #[allow(
+        dead_code,
+        reason = "The updater fetches assets; the server shares this module but only checks the manifest."
+    )]
     pub fn asset(&self, b: &Blob, apk: bool) -> Result<Vec<u8>> {
         match self {
             Self::Offline(p) => bytes(p, b, apk),
@@ -526,7 +530,7 @@ pub fn exe_version(p: &Path) -> Result<String> {
         if n == 0 || n > 4 * 1024 * 1024 {
             return Err("missing PE file version".into());
         }
-        let mut b = vec![0u32; (n as usize + 3) / 4];
+        let mut b = vec![0u32; (n as usize).div_ceil(4)];
         if GetFileVersionInfoW(f.as_ptr(), 0, n, b.as_mut_ptr() as _) == 0
             || VerQueryValueW(b.as_ptr() as _, [92u16, 0].as_ptr(), &mut data, &mut size) == 0
             || size < 52

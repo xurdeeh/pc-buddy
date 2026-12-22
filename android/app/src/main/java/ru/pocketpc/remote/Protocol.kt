@@ -50,6 +50,10 @@ class Pairing private constructor(val origin: String, val host: String, val pin:
 }
 
 class HttpFailure(val status:Int,val reason:String?=null):Exception()
+// The LAN server certificate is self-signed: the owner's invitation pins its exact DER hash.
+// Validate time and the paired IP SAN as well. This class is never used for the public feed.
+// Regression: ProtocolTest.requiresExactPinnedLeafAndExactIpSan and the loopback pairing test.
+@android.annotation.SuppressLint("CustomX509TrustManager")
 class PinTrust(private val p:Pairing):X509TrustManager {
     override fun getAcceptedIssuers():Array<X509Certificate> = emptyArray()
     override fun checkClientTrusted(chain:Array<out X509Certificate>?,authType:String?){throw CertificateException("Client certificate not supported")}

@@ -59,7 +59,7 @@ fn read(k: HKEY) -> Result<Option<String>, String> {
     if r != ERROR_SUCCESS
         || ty != REG_SZ
         || len == 0
-        || len % 2 != 0
+        || !len.is_multiple_of(2)
         || len as usize / 2 > data.len()
     {
         return Err("Не удалось прочитать запись автозапуска.".into());

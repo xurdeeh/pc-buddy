@@ -905,7 +905,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_GETMINMAXINFO => {
             let m = &mut *(lp as *mut MINMAXINFO);
             let area = work_area(hwnd);
-            let d = GetDpiForWindow(hwnd).max(96).min(120);
+            let d = GetDpiForWindow(hwnd).clamp(96, 120);
             m.ptMinTrackSize.x = px(d, 744).min(area.right - area.left);
             m.ptMinTrackSize.y = px(d, 532).min(area.bottom - area.top);
             0
@@ -982,12 +982,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             0
         }
         WM_TIMER if wp == ANIM => {
-            if !s.smoke {
-                if !s.live.closed.get() {
-                    refresh_invite(hwnd, s);
-                    s.live.tick(hwnd);
-                    SetTimer(hwnd, ANIM, s.live.next_tick_ms(), None);
-                }
+            if !s.smoke && !s.live.closed.get() {
+                refresh_invite(hwnd, s);
+                s.live.tick(hwnd);
+                SetTimer(hwnd, ANIM, s.live.next_tick_ms(), None);
             }
             0
         }

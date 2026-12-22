@@ -210,7 +210,7 @@ class MainActivity:Activity() {
         val sound=column();page.addView(sound);val vr=row();weighted(vr,text("Громкость",17,fg,true));volLabel=text("—",17,accent,true);vr.addView(volLabel);sound.addView(vr)
         volume=SeekBar(this).apply{max=100;contentDescription="Громкость ПК";progressTintList=ColorStateList.valueOf(Signal.purple);progressBackgroundTintList=ColorStateList.valueOf(line);thumbTintList=ColorStateList.valueOf(accent)
             setOnSeekBarChangeListener(object:SeekBar.OnSeekBarChangeListener{
-                override fun onProgressChanged(sb:SeekBar?,v:Int,user:Boolean){if(user)volLabel.text=v.toString()+"%"}
+                override fun onProgressChanged(sb:SeekBar?,v:Int,user:Boolean){if(user)volLabel.text=getString(R.string.volume_percent,v)}
                 override fun onStartTrackingTouch(sb:SeekBar?){dragging=true}
                 override fun onStopTrackingTouch(sb:SeekBar?){dragging=false;val v=progress;command({it.volume(v)},"Громкость изменена")}
             })}
@@ -263,7 +263,7 @@ class MainActivity:Activity() {
         fun util(k:String){fields[k]?.text=n(j,k+"_percent")?.let{it.toInt().toString()+"%"}?:"—";fields[k+"Hint"]?.text=n(j,k+"_temp_c")?.let{it.toInt().toString()+" °C"}?:"Нет датчика"}
         fun mem(k:String){val used=n(j,k+"_used_bytes");val total=n(j,k+"_total_bytes");fields[k]?.text=used?.let{f(it/1073741824)}?:"—";fields[k+"Hint"]?.text=total?.let{"из "+f(it/1073741824).removeSuffix(",0")+" ГиБ"}?:"Нет данных";meters[k]?.value=if(used!=null && total!=null && total>0)(used/total).toFloat() else 0f}
         util("cpu");util("gpu");mem("ram");mem("vram")
-        val v=n(j,"volume_percent");if(!dragging){volLabel.text=v?.let{it.toInt().toString()+"%"}?:"—";volume.progress=v?.toInt()?:0}
+        val v=n(j,"volume_percent");if(!dragging){volLabel.text=v?.let{getString(R.string.volume_percent,it.toInt())}?:"—";volume.progress=v?.toInt()?:0}
         val m=j.opt("muted") as? Boolean;mute.text=when(m){true->"Включить звук";false->"Выключить звук";null->"Звук недоступен"}
         if(gpuStale(j)){
             for(k in listOf("gpu","vram")){fields[k]?.text="—";fields[k+"Hint"]?.text="Данные устарели"}
@@ -313,7 +313,7 @@ class MainActivity:Activity() {
         if(!::updateBanner.isInitialized)return
         val p=pendingInfo
         updateBanner.visibility=if(p!=null)View.VISIBLE else View.GONE
-        if(p!=null)updateBanner.text="Установить обновление "+p.version
+        if(p!=null)updateBanner.text=getString(R.string.install_version,p.version)
     }
     private fun checkUpdate(manual:Boolean){checkUpdate(manual,false)}
     private fun checkUpdate(manual:Boolean,allowMetered:Boolean){

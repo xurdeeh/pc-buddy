@@ -574,7 +574,7 @@ mod tests {
     }
     #[test]
     fn framed_ipc_rejects_bad_values() {
-        assert_eq!(decode(&encode(None)).is_none(), true);
+        assert!(decode(&encode(None)).is_none());
         let g = Gpu {
             name: Some("Sample GPU".into()),
             pct: Some(0),

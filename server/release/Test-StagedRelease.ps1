@@ -19,12 +19,24 @@ foreach($ext in 'exe','apk'){
 $latest=Join-Path $assets 'latest.json'
 $orig=[IO.File]::ReadAllBytes((Join-Path $Feed 'latest.json'))
 [IO.File]::WriteAllBytes($latest,$orig)
+# Windows-safe ownership: retain the specific process object's SafeHandle before the
+# wait. Do not look up a PID or stop any other instance of the same executable.
+function Wait-OwnedVerifier([Diagnostics.Process]$process,[int]$milliseconds){
+ $owned=$process.SafeHandle
+ if($process.WaitForExit($milliseconds)){return}
+ if(!('PCBuddyQA.VerifierNative' -as [type])){
+  Add-Type -TypeDefinition 'using Microsoft.Win32.SafeHandles; using System.Runtime.InteropServices; namespace PCBuddyQA { public static class VerifierNative { [DllImport("kernel32.dll",SetLastError=true)] public static extern bool TerminateProcess(SafeProcessHandle process,uint status); } }'
+ }
+ $stopped=[PCBuddyQA.VerifierNative]::TerminateProcess($owned,124)
+ if(!$process.WaitForExit(5000)){throw "Timed-out verifier did not exit (TerminateProcess=$stopped)"}
+ throw 'Verifier exceeded its deadline and was stopped'
+}
 function Check([bool]$good,[string]$name,[string]$mode="--verify-feed") {
  $info=[Diagnostics.ProcessStartInfo]::new()
  $info.FileName=$exe;$info.Arguments=$mode;$info.UseShellExecute=$false
  $info.CreateNoWindow=$true;$info.RedirectStandardOutput=$true;$info.RedirectStandardError=$true
  $p=[Diagnostics.Process]::Start($info)
- try{if(-not $p.WaitForExit(20000)){throw 'Verifier did not complete in time'};if(($p.ExitCode -eq 0) -ne $good){throw ('Unexpected verification result: '+$name)};Write-Output ("PASS: "+$name)} finally{$p.Dispose()}
+ try{Wait-OwnedVerifier $p 20000;if(($p.ExitCode -eq 0) -ne $good){throw ('Unexpected verification result: '+$name)};Write-Output ("PASS: "+$name)} finally{$p.Dispose()}
 }
 Check $true 'signed manifest and both original binaries accepted'
 $sig=[Convert]::FromBase64String($doc.signature);$sig[0]=$sig[0] -bxor 1;$doc.signature=[Convert]::ToBase64String($sig)

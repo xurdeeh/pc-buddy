@@ -18,7 +18,7 @@ android {
         def configured = providers.gradleProperty('pcBuddyReleaseBase').orElse('disabled').get().trim()
         def releaseBase = configured == 'disabled' ? '' : configured
         if (releaseBase && !(releaseBase ==~ /^https:\/\/[A-Za-z0-9.-]+\/[A-Za-z0-9_\/.\-]*\/$/)) throw new GradleException('pcBuddyReleaseBase must be disabled or a fixed HTTPS directory URL ending with a slash')
-        def officialKey = file('src/main/res/raw/release_public_key.txt').text.trim().toLowerCase(java.util.Locale.ROOT)
+        def officialKey = file('config/release_public_key.txt').text.trim().toLowerCase(java.util.Locale.ROOT)
         def canonical = '1cb99c9c6a76c6f1ae2c1fae27e3332070b57dd4a1126b526150fadec7859793'
         def digest = { String point -> java.security.MessageDigest.getInstance('SHA-256').digest(point.getBytes('US-ASCII')).encodeHex().toString() }
         def signingPoint = providers.gradleProperty('pcBuddyReleasePublicKey').orElse('').get().trim()

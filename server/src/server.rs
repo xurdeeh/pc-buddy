@@ -30,18 +30,27 @@ impl Origin {
     }
 }
 
+pub(super) fn tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    // Keep the installed peers' existing TLS provider; migrating to a PQ-capable
+    // provider needs separate compatibility and packaging tests.
+    #[expect(
+        deprecated,
+        reason = "rustls 0.23.49 deprecates ring for lack of post-quantum support"
+    )]
+    let provider = rustls::crypto::ring::default_provider();
+    Arc::new(provider)
+}
+
 pub fn tls(id: &Identity) -> Result<TlsAcceptor, String> {
-    let mut conf = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .map_err(|_| "Не удалось настроить TLS 1.3.")?
-    .with_no_client_auth()
-    .with_single_cert(
-        vec![CertificateDer::from(id.cert.clone())],
-        PrivatePkcs8KeyDer::from(id.key.clone()).into(),
-    )
-    .map_err(|_| "Ошибка локального сертификата.")?;
+    let mut conf = rustls::ServerConfig::builder_with_provider(tls_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|_| "Не удалось настроить TLS 1.3.")?
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(id.cert.clone())],
+            PrivatePkcs8KeyDer::from(id.key.clone()).into(),
+        )
+        .map_err(|_| "Ошибка локального сертификата.")?;
     conf.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(TlsAcceptor::from(Arc::new(conf)))
 }

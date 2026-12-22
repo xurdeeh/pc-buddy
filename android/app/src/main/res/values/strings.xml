@@ -1,1 +1,7 @@
-<resources><string name="app_name">PC Buddy</string><color name="signal_bg">#090A10</color></resources>
+<resources>
+    <string name="app_name">PC Buddy</string>
+    <color name="signal_bg">#090A10</color>
+    <string name="volume_percent">%1$d%%</string>
+    <string name="install_version">Установить обновление %1$s</string>
+    <string name="scan_pc_code">Наведи камеру на QR-код на экране ПК</string>
+</resources>
