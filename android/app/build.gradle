@@ -43,6 +43,8 @@ android {
             maxHeapSize = '1600m'
             inputs.property 'withDryRun', System.getenv('POCKET_DRYRUN_EXE') ?: ''
             inputs.property 'dryRunLoopback', System.getenv('POCKET_DRYRUN_LOOPBACK') ?: ''
+            inputs.property 'dryRunExpectedVersion', System.getenv('POCKET_DRYRUN_EXPECT_VERSION') ?: ''
+            inputs.property 'dryRunRequire127', System.getenv('POCKET_DRYRUN_REQUIRE_127') ?: ''
             if(System.getenv('POCKET_DRYRUN_EXE')) inputs.file(System.getenv('POCKET_DRYRUN_EXE'))
             dependsOn stageSdks
             systemProperty 'robolectric.offline', 'true'

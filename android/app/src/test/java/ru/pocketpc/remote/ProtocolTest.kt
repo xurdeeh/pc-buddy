@@ -169,10 +169,10 @@ class ProtocolTest {
             }
             // Exercise the new contract strictly in the launched loopback-only dry-run fixture.
             // Never send controls to a real paired computer, even if an old fixture reports capabilities.
-            val require127=System.getenv("POCKET_DRYRUN_REQUIRE_127")=="1"
-            if(require127){
+            val expectedVersion=System.getenv("POCKET_DRYRUN_EXPECT_VERSION") ?: if(System.getenv("POCKET_DRYRUN_REQUIRE_127")=="1") "1.2.7" else null
+            if(expectedVersion!=null){
                 assertTrue("Use the loopback-only dry run",loop);assertEquals("PC Buddy QA",j.getString("pc_name"))
-                assertEquals("1.2.7",j.getString("server_version"))
+                assertEquals(expectedVersion,j.getString("server_version"))
                 for(cap in listOf("media","sleep","restart","power_timer"))assertTrue(cap,ControlStatus.supports(j,cap))
             }
             if(loop && j.optString("pc_name")=="PC Buddy QA" && ControlStatus.supports(j,"power_timer")){
