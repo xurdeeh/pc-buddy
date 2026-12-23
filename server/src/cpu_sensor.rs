@@ -63,6 +63,187 @@ fn layout(p: Provider, b: &[u8]) -> Option<usize> {
 fn fresh(t: u64, now: u64) -> bool {
     t > 0 && t <= now.saturating_add(2) && now.saturating_sub(t) <= 30
 }
+// Extract only the SMBIOS Type 2 motherboard manufacturer/product. No serials,
+// UUIDs or raw firmware bytes are logged or retained. No device I/O.
+#[derive(Clone, Debug)]
+struct Board {
+    manufacturer: String,
+    product: String,
+}
+impl Board {
+    fn matches_group(&self, group: &[u8]) -> bool {
+        let vendor = match self.manufacturer.to_ascii_lowercase().as_str() {
+            "gigabyte technology co., ltd." => "GIGABYTE",
+            "asustek computer inc." => "ASUS",
+            "micro-star international co., ltd." => "MSI",
+            _ => self.manufacturer.as_str(),
+        };
+        [vendor, self.manufacturer.as_str()].iter().any(|maker| {
+            let name = format!("{} {}", maker, self.product);
+            let name = name.as_bytes();
+            if !group
+                .get(..name.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(name))
+            {
+                return false;
+            }
+            let suffix = &group[name.len()..];
+            if suffix.is_empty() {
+                return true;
+            }
+            // Recognized motherboard sensor-controller suffix, not an arbitrary
+            // model suffix (e.g. a different board marked WIFI/AX/REV).
+            let Some(chip) = suffix
+                .strip_prefix(b" (")
+                .and_then(|s| s.strip_suffix(b")"))
+            else {
+                return false;
+            };
+            [b"ITE ".as_slice(), b"Nuvoton ", b"Fintek ", b"Winbond "]
+                .iter()
+                .any(|prefix| {
+                    chip.len() > prefix.len()
+                        && chip
+                            .get(..prefix.len())
+                            .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+                        && chip
+                            .iter()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(*c, b' ' | b'-' | b'_'))
+                })
+        })
+    }
+}
+fn smbios_board(raw: &[u8]) -> Option<Board> {
+    // RawSMBIOSData header (Windows GetSystemFirmwareTable RSMB):
+    // 4 version/method bytes, u32 table length, then DMTF SMBIOS structures.
+    let length = num(raw, 4)? as usize;
+    let mut records = raw.get(8..)?;
+    if length != records.len() || length > LIMIT {
+        return None;
+    }
+    let mut board = None;
+    while !records.is_empty() {
+        let ty = *records.first()?;
+        let size = usize::from(*records.get(1)?);
+        if size < 4 {
+            return None;
+        }
+        let formatted = records.get(..size)?;
+        let strings = records.get(size..)?;
+        let end = strings.windows(2).position(|v| v == [0, 0])?;
+        // Type 2, baseboard type 0x0A (motherboard). A secondary motherboard
+        // or a malformed identity cannot select a unique CPU fan.
+        if ty == 2 && formatted.get(13) == Some(&0x0a) {
+            if board.is_some() {
+                return None;
+            }
+            let label = |index: usize| -> Option<String> {
+                let field = strings[..end]
+                    .split(|v| *v == 0)
+                    .nth(index.checked_sub(1)?)?
+                    .trim_ascii();
+                if field.is_empty()
+                    || field.len() > 128
+                    || !field.iter().all(|v| v.is_ascii_graphic() || *v == b' ')
+                {
+                    return None;
+                }
+                let s = std::str::from_utf8(field).ok()?;
+                if [
+                    "Unknown",
+                    "Default string",
+                    "To be filled by O.E.M.",
+                    "System Product Name",
+                    "None",
+                    "Not Specified",
+                ]
+                .iter()
+                .any(|v| s.eq_ignore_ascii_case(v))
+                {
+                    return None;
+                }
+                Some(s.to_owned())
+            };
+            board = Some(Board {
+                manufacturer: label(usize::from(*formatted.get(4)?))?,
+                product: label(usize::from(*formatted.get(5)?))?,
+            });
+        }
+        if ty == 127 {
+            return if size == 4 && end == 0 { board } else { None };
+        }
+        records = strings.get(end.checked_add(2)?..)?;
+    }
+    None
+}
+
+#[cfg(windows)]
+fn board_identity() -> Option<&'static Board> {
+    use std::sync::OnceLock;
+    use windows_sys::Win32::System::SystemInformation::GetSystemFirmwareTable;
+    static BOARD: OnceLock<Option<Board>> = OnceLock::new();
+    BOARD
+        .get_or_init(|| {
+            // Read OS-cached SMBIOS, never EFI or other firmware I/O. Bound the
+            // table before allocating and discard the complete bytes immediately.
+            const RSMB: u32 = u32::from_be_bytes(*b"RSMB");
+            let n = unsafe { GetSystemFirmwareTable(RSMB, 0, std::ptr::null_mut(), 0) };
+            if n < 8 || n as usize > LIMIT {
+                return None;
+            }
+            let mut table = vec![0u8; n as usize];
+            if unsafe { GetSystemFirmwareTable(RSMB, 0, table.as_mut_ptr(), n) } != n {
+                return None;
+            }
+            smbios_board(&table)
+        })
+        .as_ref()
+}
+
+/// Original (not renamed) motherboard CPU tachometer, never a fan-percent
+/// reading, attached GPU, chassis, second CPU_OPT header or an arbitrary pump.
+fn hw_fan(b: &[u8], now: u64, board: &Board) -> Option<u32> {
+    let [g, r] = hw_sections(b)?;
+    if !fresh(u64::from_le_bytes(b.get(12..20)?.try_into().ok()?), now) {
+        return None;
+    }
+    let groups = b.get(g.0..g.2)?;
+    let mut result = None;
+    for x in b.get(r.0..r.2)?.chunks_exact(r.1) {
+        if num(x, 0)? != 3 {
+            // SENSOR_TYPE_FAN
+            continue;
+        }
+        let idx = (num(x, 4)? as usize).checked_mul(g.1)?;
+        let group = groups.get(idx..idx.checked_add(g.1)?)?;
+        let original = cstr(group.get(8..136)?);
+        let label = cstr(x.get(12..140)?);
+        if !board.matches_group(original)
+            || ![
+                b"CPU".as_slice(),
+                b"CPU Fan",
+                b"CPU_FAN",
+                b"CPU Fan Speed",
+                b"CPU Fan Tachometer",
+            ]
+            .iter()
+            .any(|v| label.eq_ignore_ascii_case(v))
+        {
+            continue;
+        }
+        // Duplicate (even equal) readings and malformed units are ambiguous.
+        if result.is_some() || !cstr(x.get(268..284)?).eq_ignore_ascii_case(b"RPM") {
+            return None;
+        }
+        let v = f64::from_le_bytes(x.get(284..292)?.try_into().ok()?);
+        if !v.is_finite() || !(0.0..=100_000.0).contains(&v) {
+            return None;
+        }
+        result = Some(v.round() as u32);
+    }
+    result
+}
+
 fn celsius(value: f64, units: &[u8]) -> Option<f64> {
     let u = cstr(units);
     let v = match u {
@@ -180,7 +361,7 @@ mod local {
             }
         }
     }
-    struct Guard(Owned);
+    struct Guard(Owned, bool);
     impl Drop for Guard {
         fn drop(&mut self) {
             unsafe {
@@ -207,7 +388,8 @@ mod local {
         }
         let h = Owned(h);
         match unsafe { WaitForSingleObject(h.0, 10) } {
-            0 | 0x80 => Some(Some(Guard(h))),
+            0 => Some(Some(Guard(h, true))),
+            0x80 => Some(Some(Guard(h, false))),
             _ => None,
         }
     }
@@ -299,7 +481,7 @@ mod local {
     pub(super) fn read<T>(
         p: Provider,
         name: &str,
-        decode: impl FnOnce(&[u8]) -> Option<T>,
+        decode: impl FnOnce(&[u8], bool) -> Option<T>,
     ) -> Option<T> {
         let h = unsafe { OpenFileMappingW(4, 0, wide(name).as_ptr()) };
         if h.is_null() {
@@ -324,8 +506,9 @@ mod local {
         if head != data[..prefix] || head != copy(&head_view, prefix) {
             return None;
         }
+        let coherent = lock.as_ref().is_some_and(|guard| guard.1);
         drop(lock);
-        decode(&data)
+        decode(&data, coherent)
     }
 }
 
@@ -365,28 +548,24 @@ fn msi_fan(b: &[u8], now: u64) -> Option<u32> {
     measured
 }
 
-#[cfg(windows)]
-fn msi_readings(now: u64) -> Readings {
-    use std::{
-        sync::Mutex,
-        time::{Duration, Instant},
-    };
-    type Published = Option<(u64, Readings)>;
-    static CACHE: Mutex<Option<(Instant, Published)>> = Mutex::new(None);
-    let Ok(mut cache) = CACHE.try_lock() else {
-        return (None, None);
-    };
+type Published = Option<(u64, Readings)>;
+type Cache = Option<(std::time::Instant, Published)>;
+
+fn use_cached(
+    cache: &mut Cache,
+    now: u64,
+    tick: std::time::Instant,
+    read: impl FnOnce() -> Published,
+) -> Readings {
     let snapshot = match *cache {
-        Some((time, data)) if time.elapsed() < Duration::from_secs(3) => data,
+        Some((time, data))
+            if tick.saturating_duration_since(time) < std::time::Duration::from_secs(3) =>
+        {
+            data
+        }
         _ => {
-            let data = local::read(Provider::Msi, "MAHMSharedMemory", |b| {
-                let timestamp = u64::from(num(b, 20)?);
-                if !fresh(timestamp, now) {
-                    return None;
-                }
-                Some((timestamp, (parse(Provider::Msi, b, now), msi_fan(b, now))))
-            });
-            *cache = Some((Instant::now(), data));
+            let data = read();
+            *cache = Some((tick, data));
             data
         }
     };
@@ -394,6 +573,51 @@ fn msi_readings(now: u64) -> Readings {
         .filter(|(stamp, _)| fresh(*stamp, now))
         .map(|(_, data)| data)
         .unwrap_or_default()
+}
+
+#[cfg(windows)]
+fn msi_readings(now: u64) -> Readings {
+    use std::{sync::Mutex, time::Instant};
+    static CACHE: Mutex<Cache> = Mutex::new(None);
+    let Ok(mut cache) = CACHE.try_lock() else {
+        return (None, None);
+    };
+    use_cached(&mut cache, now, Instant::now(), || {
+        local::read(Provider::Msi, "MAHMSharedMemory", |b, _| {
+            let timestamp = u64::from(num(b, 20)?);
+            if !fresh(timestamp, now) {
+                return None;
+            }
+            Some((timestamp, (parse(Provider::Msi, b, now), msi_fan(b, now))))
+        })
+    })
+}
+
+#[cfg(windows)]
+fn hw_readings(now: u64) -> Readings {
+    use std::{sync::Mutex, time::Instant};
+    static CACHE: Mutex<Cache> = Mutex::new(None);
+    let Ok(mut cache) = CACHE.try_lock() else {
+        return (None, None);
+    };
+    use_cached(&mut cache, now, Instant::now(), || {
+        // Existing HWiNFO external publication, one snapshot for both values.
+        // Never start/configure HWiNFO or keep its mapping open. The producer
+        // controls publishing, including expiry of its own licensed session.
+        local::read(Provider::Hw, "Global\\HWiNFO_SENS_SM2", |b, coherent| {
+            let timestamp = u64::from_le_bytes(b.get(12..20)?.try_into().ok()?);
+            if !fresh(timestamp, now) {
+                return None;
+            }
+            let temp = parse(Provider::Hw, b, now);
+            let fan = if coherent {
+                board_identity().and_then(|board| hw_fan(b, now, board))
+            } else {
+                None
+            };
+            Some((timestamp, (temp, fan)))
+        })
+    })
 }
 
 /// Missing, disabled, ambiguous or stale publications produce None, not zero.
@@ -404,15 +628,14 @@ pub(super) fn cpu_readings() -> Readings {
             return (None, None);
         };
         let now = time.as_secs();
-        let (msi_temp, fan) = msi_readings(now);
-        let temp = local::helper(now)
-            .or_else(|| {
-                local::read(Provider::Hw, "Global\\HWiNFO_SENS_SM2", |b| {
-                    parse(Provider::Hw, b, now)
-                })
-            })
-            .or(msi_temp);
-        (temp, fan)
+        let (msi_temp, msi_fan) = msi_readings(now);
+        let helper = local::helper(now);
+        let (hw_temp, hw_fan) = if helper.is_none() || msi_fan.is_none() {
+            hw_readings(now)
+        } else {
+            (None, None)
+        };
+        (helper.or(hw_temp).or(msi_temp), msi_fan.or(hw_fan))
     }
     #[cfg(not(windows))]
     {
@@ -500,6 +723,147 @@ mod tests {
         assert_eq!(msi_fan(&b, NOW), None);
     }
 
+    fn board_fixture() -> Board {
+        Board {
+            manufacturer: "Gigabyte Technology Co., Ltd.".into(),
+            product: "B760M GAMING X DDR4 GEN5".into(),
+        }
+    }
+    fn hw_fan_fixture() -> Vec<u8> {
+        let mut b = hw();
+        let g = 48;
+        let r = 440;
+        b[g + 8..g + 136].fill(0);
+        txt(
+            &mut b,
+            g + 8,
+            b"GIGABYTE B760M GAMING X DDR4 GEN5 (ITE IT8689E)",
+        );
+        b[r + 12..r + 140].fill(0);
+        txt(&mut b, r + 12, b"CPU");
+        put(&mut b, r, 3);
+        b[r + 268..r + 284].fill(0);
+        txt(&mut b, r + 268, b"RPM");
+        txt(&mut b, r + 284, &1250f64.to_le_bytes());
+        b
+    }
+    #[test]
+    fn publisher_cache_never_retimes_stale_or_missing_rpm() {
+        let start = std::time::Instant::now();
+        let mut cache = None;
+        assert_eq!(
+            use_cached(&mut cache, NOW, start, || Some((
+                NOW - 29,
+                (Some(44.0), Some(0))
+            ))),
+            (Some(44.0), Some(0))
+        );
+        assert_eq!(
+            use_cached(
+                &mut cache,
+                NOW + 2,
+                start + std::time::Duration::from_secs(2),
+                || panic!("cache must avoid a duplicate probe")
+            ),
+            (None, None)
+        );
+        assert_eq!(
+            use_cached(
+                &mut cache,
+                NOW + 3,
+                start + std::time::Duration::from_secs(3),
+                || None
+            ),
+            (None, None)
+        );
+        assert_eq!(
+            use_cached(
+                &mut cache,
+                NOW + 4,
+                start + std::time::Duration::from_secs(4),
+                || panic!("absent publication is also cached")
+            ),
+            (None, None)
+        );
+        assert_eq!(
+            use_cached(
+                &mut cache,
+                NOW + 6,
+                start + std::time::Duration::from_secs(6),
+                || Some((NOW + 6, (None, Some(1400))))
+            ),
+            (None, Some(1400))
+        );
+    }
+    #[test]
+    fn hw_fan_requires_exact_motherboard_original_label_and_rpm() {
+        let board = board_fixture();
+        let mut b = hw_fan_fixture();
+        assert_eq!(hw_fan(&b, NOW, &board), Some(1250));
+        assert_eq!(hw_fan(&b, NOW + 31, &board), None);
+        assert_eq!(hw_fan(&b, NOW - 3, &board), None);
+        assert_eq!(hw_fan(&b[..b.len() - 1], NOW, &board), None);
+        // Current (not min/max/avg), including genuine zero.
+        for value in [f64::NAN, f64::INFINITY, -1.0, 100_001.] {
+            txt(&mut b, 724, &value.to_le_bytes());
+            assert_eq!(hw_fan(&b, NOW, &board), None);
+        }
+        txt(&mut b, 724, &0f64.to_le_bytes());
+        assert_eq!(hw_fan(&b, NOW, &board), Some(0));
+        let mut wrong = board.clone();
+        wrong.product += "X";
+        assert_eq!(hw_fan(&b, NOW, &wrong), None);
+        let mut wrong = board.clone();
+        wrong.manufacturer = "Another maker".into();
+        assert_eq!(hw_fan(&b, NOW, &wrong), None);
+        let mut b = hw_fan_fixture();
+        b[452..580].fill(0);
+        txt(&mut b, 452, b"CPU Fan OPT");
+        // User-renamed label cannot transform an optional fan into CPU_FAN.
+        txt(&mut b, 580, b"CPU Fan");
+        assert_eq!(hw_fan(&b, NOW, &board), None);
+        let mut b = hw_fan_fixture();
+        b[708] = b'%';
+        assert_eq!(hw_fan(&b, NOW, &board), None);
+        let mut b = hw_fan_fixture();
+        put(&mut b, 440, 1);
+        assert_eq!(hw_fan(&b, NOW, &board), None);
+        let mut b = hw_fan_fixture();
+        put(&mut b, 444, 1);
+        assert_eq!(hw_fan(&b, NOW, &board), None);
+        let mut b = hw_fan_fixture();
+        put(&mut b, 40, 2);
+        b.extend_from_within(440..);
+        assert_eq!(hw_fan(&b, NOW, &board), None);
+    }
+    fn raw_board_fixture(repeated: bool) -> Vec<u8> {
+        let mut body = vec![2, 15, 0, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 10, 0];
+        body.extend_from_slice(b"Gigabyte Technology Co., Ltd.\0B760M GAMING X DDR4 GEN5\0\0");
+        if repeated {
+            body.extend_from_within(..);
+        }
+        body.extend_from_slice(&[127, 4, 0, 0, 0, 0]);
+        let mut raw = vec![0, 3, 5, 0];
+        raw.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&body);
+        raw
+    }
+    #[test]
+    fn firmware_identity_requires_one_complete_motherboard_and_no_prefix_guessing() {
+        let b = raw_board_fixture(false);
+        let board = smbios_board(&b).unwrap();
+        assert_eq!(board.product, board_fixture().product);
+        assert_eq!(board.manufacturer, board_fixture().manufacturer);
+        assert!(board.matches_group(b"GIGABYTE B760M GAMING X DDR4 GEN5 (ITE IT8689E)"));
+        assert!(!board.matches_group(b"GIGABYTE B760M GAMING X DDR4 GEN5 WIFI"));
+        assert!(!board.matches_group(b"GIGABYTE B760M GAMING X DDR4 GEN5 (GPU)"));
+        assert!(!board.matches_group(b"GPU [#0]: GIGABYTE B760M GAMING X DDR4 GEN5"));
+        assert!(smbios_board(&raw_board_fixture(true)).is_none());
+        assert!(smbios_board(&b[..b.len() - 1]).is_none());
+        let mut wrong = b;
+        wrong[8 + 4] = 9;
+        assert!(smbios_board(&wrong).is_none());
+    }
     #[test]
     fn reads_hw_current_intel_dts_only() {
         let mut b = hw();
