@@ -65,6 +65,8 @@ class MainActivity:Activity() {
     private var connected=false; private var snapshot:JSONObject?=null
     private var api:RemoteApi?=null; private var currentPair:Pairing?=null; private lateinit var vault:Vault
     private var wakingUntil=0L; private var nextWake=0L
+    // The test replaces persistence with an in-memory sink; production always uses the existing vault.
+    internal var persistWake:(String)->Unit = {vault.save(it)}
     // Replaced only in the native UI test so tapping the real button sends no datagram.
     internal var wakeTransport:(android.content.Context,Pairing)->Unit = ::sendWake
     private lateinit var wakeCard:LinearLayout; private lateinit var wakeButton:Button
@@ -262,9 +264,9 @@ class MainActivity:Activity() {
         page.addView(more);page.addView(extra);extra.visibility=View.GONE;space(extra,10)
         mute=button("Выключить звук"){val now=snapshot?.opt("muted") as? Boolean;if(now!=null)command({it.mute(!now)},if(now)"Звук включён" else "Звук выключен")};extra.addView(mute)
         space(extra,8)
-        wakeSettings=button("Настроить включение"){configureWake()};extra.addView(wakeSettings);space(extra,8)
+        wakeSettings=button("Указать MAC-адрес для включения"){configureWake()}
+        extra.addView(wakeSettings,LinearLayout.LayoutParams(-1,-2).apply{bottomMargin=d(8)})
         extra.addView(button("Проверить обновления приложения"){if(GlobalRelease.configured(this))checkPublic(true) else checkUpdate(true)});space(extra,8)
-        if(GlobalRelease.configured(this)){extra.addView(button("Проверить обновление с ПК"){checkUpdate(true)});space(extra,8)}
         val footer=row();refresh=button("Обновить данные"){handler.removeCallbacks(poller);poll()};weighted(footer,refresh);gap(footer)
         weighted(footer,button("Забыть ПК"){AlertDialog.Builder(this).setTitle("Забыть этот ПК?").setMessage("Для подключения понадобится код с компьютера.").setNegativeButton("Отмена",null).setPositiveButton("Забыть"){_,_-> forgetPair()}.show()});extra.addView(footer)
         space(extra,12);extra.addView(text(getString(R.string.app_name)+" · "+BuildConfig.VERSION_NAME,13,muted))
@@ -308,9 +310,10 @@ class MainActivity:Activity() {
         for(k in listOf("cpu","gpu")){
             val rpm=ControlStatus.fanRpm(j,k)
             fields[k+"Fan"]?.apply{
-                visibility=if(rpm==null)View.GONE else View.VISIBLE
-                text=rpm?.let{it.toString()+" об/мин"}?:""
-                contentDescription=if(rpm==null)null else "Вентилятор "+(if(k=="cpu")"ЦП" else "ГП")+", "+text
+                val reported=j.has(k+"_fan_rpm")
+                visibility=if(reported)View.VISIBLE else View.GONE
+                text=when{rpm!=null->"$rpm об/мин";reported->"Обороты: —";else->""}
+                contentDescription=if(reported)"Вентилятор "+(if(k=="cpu")"ЦП" else "ГП")+", "+(rpm?.let{"$it об/мин"}?:"нет данных об оборотах") else null
             }
         }
         val v=n(j,"volume_percent");if(!dragging){volLabel.text=v?.let{getString(R.string.volume_percent,it.toInt())}?:"—";volume.progress=v?.toInt()?:0}
@@ -332,7 +335,8 @@ class MainActivity:Activity() {
             else->"Для включения нужен MAC-адрес Ethernet на ПК. Его также можно получить при подключении к обновлённой программе Windows."}
         wakeButton.text=if(!hasMac)"Указать MAC-адрес" else if(wakingUntil>now())"Отправить ещё раз" else "Включить ПК"
         wakeButton.isEnabled=currentPair!=null&&!busy&&nextWake<=now()
-        wakeSettings.text=if(hasMac)"Настройки Wake-on-LAN" else "Настроить включение"
+        wakeSettings.visibility=if(currentPair!=null && (!connected || !hasMac || currentPair?.wakeManual==true))View.VISIBLE else View.GONE
+        wakeSettings.text=if(hasMac)"Изменить MAC-адрес для включения" else "Указать MAC-адрес для включения"
         wakeSettings.isEnabled=currentPair!=null&&!busy
     }
     private fun offline(msg:String,error:Boolean=true){
@@ -470,7 +474,7 @@ class MainActivity:Activity() {
     private fun storeWake(next:Pairing,done:((Boolean)->Unit)?=null) {
         if(forgetting || savingWake===next)return
         val g=pairGeneration;savingWake=next
-        vaultIO.execute{val ok=runCatching{vault.save(next.invitation())}.isSuccess;runOnUiThread{
+        vaultIO.execute{val ok=runCatching{persistWake(next.invitation())}.isSuccess;runOnUiThread{
             if(isDestroyed || g!=pairGeneration || savingWake!==next)return@runOnUiThread
             savingWake=null
             if(ok)currentPair=next
@@ -478,35 +482,51 @@ class MainActivity:Activity() {
             done?.invoke(ok)
         }}
     }
+    private fun suggestedWake(j:JSONObject?):Pair<String,String>?{
+        if(j==null)return null
+        val mac=Wake.macOrNull(j.optString("wake_mac"))?:return null
+        val broadcast=j.optString("wake_broadcast").takeIf{Pairing.isPrivateIPv4(it)}?:return null
+        return mac to broadcast
+    }
     private fun learnWake(j:JSONObject){
         val p=currentPair?:return
-        if(savingWake!=null || forgetting || !j.has("wake_mac"))return // Windows 1.0: retain explicit manual setting.
-        val mac=Wake.macOrNull(j.optString("wake_mac"))
-        val b=j.optString("wake_broadcast").takeIf{Pairing.isPrivateIPv4(it)}
-        if(mac!=null&&b!=null){
-            if(mac!=p.wakeMac||b!=p.wakeBroadcast||p.wakeManual)storeWake(p.withWake(mac,b))
-        }else if(!p.wakeManual&&p.wakeMac!=null)storeWake(p.withWake(null,null))
+        if(savingWake!=null || forgetting || p.wakeManual || !j.has("wake_mac"))return
+        val suggested=suggestedWake(j)
+        if(suggested!=null){
+            val (mac,b)=suggested
+            if(mac!=p.wakeMac||b!=p.wakeBroadcast)storeWake(p.withWake(mac,b))
+        }else if(p.wakeMac!=null)storeWake(p.withWake(null,null))
     }
     private fun configureWake(){
         val p=currentPair?:return
-        if(p.wakeMac!=null&&!p.wakeManual){
-            AlertDialog.Builder(this).setTitle("Включение по сети").setMessage("Ethernet-адрес получен от подключённого ПК: "+p.wakeMac+". Когда компьютер не отвечает, сверху появится кнопка «Включить ПК».")
-                .setPositiveButton("Понятно",null).show();return
-        }
         val box=column().apply{setPadding(d(22),d(8),d(22),0)}
         box.addView(text("Введи физический адрес Ethernet именно этого ПК. Его можно найти в Windows: Параметры → Сеть и Интернет → Ethernet.",15,muted));space(box,12)
         val field=EditText(this).apply{hint="AA:BB:CC:DD:EE:FF";setText(p.wakeMac?:"");isSingleLine=true;isSaveEnabled=false;importantForAutofill=View.IMPORTANT_FOR_AUTOFILL_NO;inputType=InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS}
         box.addView(field)
-        val dlg=AlertDialog.Builder(this).setTitle("MAC-адрес Ethernet").setView(box).setNegativeButton("Отмена",null).setPositiveButton("Сохранить",null).create()
-        dlg.setOnShowListener{dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener{
+        val builder=AlertDialog.Builder(this).setTitle("MAC-адрес Ethernet").setView(box).setNegativeButton("Отмена",null).setPositiveButton("Сохранить",null)
+        val offerAuto=p.wakeManual && suggestedWake(snapshot)!=null
+        if(offerAuto)builder.setNeutralButton("Автоматически",null)
+        val dlg=builder.create()
+        dlg.show()
+        val save=dlg.getButton(AlertDialog.BUTTON_POSITIVE);val auto=dlg.getButton(AlertDialog.BUTTON_NEUTRAL)
+        fun submit(next:Pairing){
+            if(currentPair?.pin!=p.pin || forgetting){dlg.dismiss();return}
+            save.isEnabled=false;auto?.isEnabled=false
+            storeWake(next){ok->
+                if(ok){dlg.dismiss();if(active)Toast.makeText(this,"Адрес сохранён. Сигнал не отправлялся.",Toast.LENGTH_SHORT).show()}
+                else {field.error="Не удалось сохранить адрес в защищённом хранилище.";save.isEnabled=true;auto?.isEnabled=true}
+            }
+        }
+        save.setOnClickListener{
             val m=Wake.macOrNull(field.text.toString())
             if(m==null)field.error="Нужен адрес Ethernet из шести пар, например 02:12:34:56:78:9A."
-            else if(currentPair?.pin!=p.pin){dlg.dismiss()}
-            else {dlg.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled=false;storeWake(p.withWake(m,null,true)){ok->
-                if(ok){dlg.dismiss();enable();if(active)Toast.makeText(this,"Адрес сохранён. Сигнал не отправлялся.",Toast.LENGTH_SHORT).show()}
-                else {field.error="Не удалось сохранить адрес в защищённом хранилище.";dlg.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled=true}
-            }}
-        }};dlg.show()
+            else submit(p.withWake(m,p.wakeBroadcast,true))
+        }
+        if(offerAuto)auto?.setOnClickListener{
+            val suggested=suggestedWake(snapshot)
+            if(suggested==null)field.error="Подключись к ПК для получения автоматического адреса."
+            else submit(p.withWake(suggested.first,suggested.second))
+        }
     }
     private fun wake(){
         val p=currentPair?:return
