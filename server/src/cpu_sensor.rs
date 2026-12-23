@@ -63,8 +63,9 @@ fn layout(p: Provider, b: &[u8]) -> Option<usize> {
 fn fresh(t: u64, now: u64) -> bool {
     t > 0 && t <= now.saturating_add(2) && now.saturating_sub(t) <= 30
 }
-// Extract only the SMBIOS Type 2 motherboard manufacturer/product. No serials,
-// UUIDs or raw firmware bytes are logged or retained. No device I/O.
+// Extract only the SMBIOS Type 2 motherboard manufacturer/product. Windows
+// returns a bounded table which can also contain serials/UUIDs; those fields
+// are not parsed, and the full table is never logged or retained. No device I/O.
 #[derive(Clone, Debug)]
 struct Board {
     manufacturer: String,
@@ -507,7 +508,12 @@ mod local {
             return None;
         }
         let coherent = lock.as_ref().is_some_and(|guard| guard.1);
+        // Release the publisher mutex and all map/view handles before decoding
+        // the private copy (which can also perform the one-time SMBIOS query).
         drop(lock);
+        drop(all);
+        drop(head_view);
+        drop(h);
         decode(&data, coherent)
     }
 }
