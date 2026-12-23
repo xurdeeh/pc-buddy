@@ -219,3 +219,53 @@ fn setup_reports_started_only_after_a_live_child_survives_startup_grace() {
     assert!(std::env::split_paths(&system_search_path().unwrap())
         .all(|p| p.is_absolute() && p.is_dir()));
 }
+
+#[test]
+#[ignore = "downloads the current public signed setup for read-only staging; never executes it"]
+fn live_public_setup_is_verified_and_pinned_without_execution() {
+    let source = Source::Online(https_feed::Channel::parse(OFFICIAL_BASE).unwrap());
+    let m = source.manifest().unwrap();
+    let b = source.setup_offer(&m).unwrap();
+    let channel = trusted_channel(&source, option_env!("PCBUDDY_UPDATE_BASE")).unwrap();
+    let data = channel
+        .get(&setup_name(&m.version).unwrap(), b.size)
+        .unwrap();
+    assert_eq!(data.len() as u64, b.size);
+    assert_eq!(hash(&data), b.sha256);
+    let root = known_local_data().unwrap().join(format!(
+        "PCBuddy-live-setup-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&root).unwrap();
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let cache = self.0.join(CACHE);
+            if let Ok(files) = fs::read_dir(&cache) {
+                for file in files {
+                    fs::remove_file(file.unwrap().path()).unwrap();
+                }
+                fs::remove_dir(&cache).unwrap();
+            }
+            fs::remove_dir(&self.0).unwrap();
+        }
+    }
+    let _scratch = Scratch(root.clone());
+    let mut verified = 0;
+    stage_and_launch(&root, &m.version, &b, &data, |p| {
+        assert_eq!(exe_version(p).unwrap(), m.version);
+        assert!(OpenOptions::new().write(true).open(p).is_err());
+        verified += 1;
+        Ok(()) // fake launcher: never start the installer or change settings
+    })
+    .unwrap();
+    assert_eq!(verified, 1);
+    println!(
+        "Verified public setup {} ({} bytes), fake launch only",
+        m.version, b.size
+    );
+}
