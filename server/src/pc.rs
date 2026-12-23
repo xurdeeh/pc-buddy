@@ -1,4 +1,6 @@
 //! Windows host operations. Arguments are fixed locally: no shell or client executable paths.
+mod controls;
+pub use controls::{media_before, MediaKey};
 use serde_json::{json, Value};
 use std::ffi::c_void;
 use std::io::{self, Read};
@@ -558,8 +560,8 @@ pub fn power(action: &str, dry_run: bool) -> Result<(), String> {
 pub fn power_before(action: &str, dry_run: bool, until: Instant) -> Result<(), String> {
     check_deadline(until)?;
     match action {
-        "lock" if dry_run => Ok(()),
-        "shutdown" if dry_run => Ok(()),
+        "lock" | "shutdown" | "restart" | "sleep" if dry_run => Ok(()),
+        "sleep" => controls::sleep_before(until),
         "lock" => {
             check_deadline(until)?;
             if unsafe { LockWorkStation() } != 0 {
@@ -571,12 +573,12 @@ pub fn power_before(action: &str, dry_run: bool, until: Instant) -> Result<(), S
                 ))
             }
         }
-        "shutdown" => {
+        "shutdown" | "restart" => {
             let dir = sysdir().map_err(|e| e.to_string())?;
             // No /f, so this program never requests forcibly closing windows with unsaved work.
             check_deadline(until)?;
             let mut child = system_command(&dir, "shutdown.exe")
-                .args(["/s", "/t", "0"])
+                .args([if action == "restart" { "/r" } else { "/s" }, "/t", "0"])
                 .creation_flags(CREATE_NO_WINDOW)
                 .spawn()
                 .map_err(|e| format!("Не удалось отправить запрос завершения: {e}"))?;
@@ -673,5 +675,18 @@ mod tests {
         assert!(first["ram_total_bytes"].as_u64().is_some_and(|v| v > 0));
         assert!(status["ram_used_bytes"].as_u64() <= status["ram_total_bytes"].as_u64());
         println!("{status}");
+    }
+}
+
+#[cfg(test)]
+mod controls127_power_tests {
+    use super::*;
+    #[test]
+    fn controls127_sleep_and_restart_are_available_in_dry_run_only_here() {
+        for a in ["sleep", "restart"] {
+            assert!(power(a, true).is_ok(), "{a}");
+            assert!(power_before(a, true, Instant::now()).is_err());
+        }
+        assert!(power("reboot /f", true).is_err());
     }
 }

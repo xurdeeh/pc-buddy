@@ -1,4 +1,5 @@
 //! Fixed authenticated HTTPS API. No filesystem, shell, or command-line endpoint.
+mod timer;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{body::Incoming, Method, Request, Response, StatusCode};
@@ -11,6 +12,15 @@ use std::{
     time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
+pub use timer::PowerTimerView;
+pub fn active_power_timer() -> Option<PowerTimerView> {
+    timer::active_power_timer()
+}
+pub fn cancel_local_power_timer() -> bool {
+    timer::cancel_local_power_timer()
+}
+#[cfg(test)]
+static CONTROL_TEST: Mutex<()> = Mutex::new(());
 
 pub type Resp = Response<Full<Bytes>>;
 const MAX_BODY: usize = 2048;
@@ -22,6 +32,7 @@ pub enum Mode {
 }
 struct Ticket {
     issued: Instant,
+    delay_seconds: Option<u32>,
     action: String,
     secret: String,
 }
@@ -46,6 +57,7 @@ impl Peer {
     }
 }
 pub struct Api {
+    timer: timer::TimerSlot,
     token: String,
     mode: Mode,
     wake: Option<crate::lan::Wake>,
@@ -64,7 +76,9 @@ impl Api {
         Self::build(token, mode, wake, None)
     }
     pub fn home(token: &str, lan: crate::lan::Lan, start: i64, end: i64) -> Arc<Self> {
-        Self::build(token, Mode::Real, lan.wake(), Some((lan, start, end)))
+        let api = Self::build(token, Mode::Real, lan.wake(), Some((lan, start, end)));
+        timer::register_local(&api);
+        api
     }
     fn build(
         token: &str,
@@ -73,6 +87,7 @@ impl Api {
         home: Option<(crate::lan::Lan, i64, i64)>,
     ) -> Arc<Self> {
         Arc::new(Self {
+            timer: timer::TimerSlot::default(),
             wake,
             home,
             verifying: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -93,12 +108,13 @@ impl Api {
     pub fn retire(&self) {
         self.active
             .store(false, std::sync::atomic::Ordering::Release);
+        self.timer.cancel();
     }
     fn live(&self) -> bool {
         self.active.load(std::sync::atomic::Ordering::Acquire)
     }
     fn valid_origin(&self) -> bool {
-        self.live()
+        let valid = self.live()
             && match (self.mode, self.home) {
                 (Mode::DryRun, None) => true,
                 (Mode::Real, Some((expected, start, end))) => {
@@ -107,7 +123,11 @@ impl Api {
                         && self.live()
                 }
                 _ => false,
-            }
+            };
+        if !valid {
+            self.timer.cancel();
+        }
+        valid
     }
     /// Fixed-size/per-peer pre-handshake gate; authenticated and anonymous use the same local-only port.
     pub fn admit(&self, ip: IpAddr) -> bool {
@@ -150,6 +170,15 @@ impl Api {
         }
     }
     fn metrics(&self) -> Value {
+        let mut v = self.sample_metrics();
+        if v["ok"] == true {
+            let yes = self.mode != Mode::ReadOnlyMetrics;
+            v["capabilities"] = json!({"media":yes,"sleep":yes,"restart":yes,"power_timer":yes});
+            v["power_timer"] = json!(self.timer.view());
+        }
+        v
+    }
+    fn sample_metrics(&self) -> Value {
         let cached = || {
             self.status.lock().ok().and_then(|c| {
                 c.as_ref()
@@ -202,7 +231,7 @@ impl Api {
             *g = None;
         }
     }
-    fn prepare(&self, ip: IpAddr, action: &str) -> Result<String, ()> {
+    fn prepare(&self, ip: IpAddr, action: &str, delay_seconds: Option<u32>) -> Result<String, ()> {
         let mut arr = [0u8; 24];
         use ring::rand::{SecureRandom, SystemRandom};
         SystemRandom::new().fill(&mut arr).map_err(|_| ())?;
@@ -212,11 +241,12 @@ impl Api {
         p.ticket = Some(Ticket {
             issued: Instant::now(),
             action: action.to_owned(),
+            delay_seconds,
             secret: secret.clone(),
         });
         Ok(secret)
     }
-    fn consume(&self, ip: IpAddr, action: &str, secret: &str) -> bool {
+    fn consume(&self, ip: IpAddr, action: &str, delay_seconds: Option<u32>, secret: &str) -> bool {
         let Ok(mut peers) = self.peers.lock() else {
             return false;
         };
@@ -228,6 +258,7 @@ impl Api {
         };
         t.issued.elapsed() < Duration::from_secs(30)
             && t.action == action
+            && t.delay_seconds == delay_seconds
             && secret.len() == t.secret.len()
             && bool::from(t.secret.as_bytes().ct_eq(secret.as_bytes()))
     }
@@ -267,15 +298,41 @@ struct Launch {
 #[serde(deny_unknown_fields)]
 struct Prepare {
     action: String,
+    #[serde(default, deserialize_with = "integer_delay")]
+    delay_seconds: Option<u32>,
 }
+// Absent means immediate; an explicit null must never silently become an immediate action.
+fn integer_delay<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+    u32::deserialize(d).map(Some)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Media {
+    action: crate::pc::MediaKey,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Empty {}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Confirm {
     action: String,
+    #[serde(default, deserialize_with = "integer_delay")]
+    delay_seconds: Option<u32>,
     challenge: String,
 }
+fn json_object<T: serde::de::DeserializeOwned>(body: &[u8]) -> Option<T> {
+    (body.iter().find(|c| !c.is_ascii_whitespace()) == Some(&b'{'))
+        .then(|| serde_json::from_slice(body).ok())
+        .flatten()
+}
 fn power_name(s: &str) -> bool {
-    matches!(s, "lock" | "shutdown")
+    matches!(s, "lock" | "shutdown" | "sleep" | "restart")
+}
+fn power_allowed(name: &str, delay: Option<u32>) -> bool {
+    power_name(name)
+        && delay.is_none_or(|d| name != "lock" && (60..=86400).contains(&d) && d.is_multiple_of(60))
 }
 fn success() -> Resp {
     response(200, json!({"ok":true}))
@@ -286,6 +343,7 @@ static ACTION_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1
 #[derive(Debug, PartialEq, Eq)]
 enum ActionError {
     Busy,
+    TimerActive,
     Unconfirmed,
     Failed,
 }
@@ -307,6 +365,19 @@ where
     V: FnOnce() -> bool + Send + 'static,
 {
     let permit = ACTION_GATE.try_acquire().map_err(|_| ActionError::Busy)?;
+    action_with_permit(permit, api, deadline, validate, f).await
+}
+async fn action_with_permit<F, V>(
+    permit: tokio::sync::SemaphorePermit<'static>,
+    api: Arc<Api>,
+    deadline: Instant,
+    validate: V,
+    f: F,
+) -> Result<(), ActionError>
+where
+    F: FnOnce() -> Result<(), String> + Send + 'static,
+    V: FnOnce() -> bool + Send + 'static,
+{
     if Instant::now() >= deadline || !api.live() {
         return Err(ActionError::Unconfirmed);
     }
@@ -323,7 +394,11 @@ where
             {
                 return;
             }
-            let result = f().map_err(|_| ActionError::Failed);
+            let result = f().map_err(|e| match e.as_str() {
+                "timer_active" => ActionError::TimerActive,
+                "action_unconfirmed" => ActionError::Unconfirmed,
+                _ => ActionError::Failed,
+            });
             let _ = tx.send(result);
         })
         .map_err(|_| ActionError::Failed)?;
@@ -336,6 +411,7 @@ where
 fn action_reply(result: Result<(), ActionError>, code: &'static str) -> Resp {
     match result {
         Ok(()) => success(),
+        Err(ActionError::TimerActive) => error(409, "timer_active"),
         Err(ActionError::Busy) => error(503, "control_busy"),
         Err(ActionError::Unconfirmed) => error(503, "action_unconfirmed"),
         Err(ActionError::Failed) => error(503, code),
@@ -435,7 +511,12 @@ async fn dispatch(api: Arc<Api>, ip: IpAddr, r: Request<Incoming>, deadline: Ins
     }
     if !matches!(
         path,
-        "/api/volume" | "/api/launch" | "/api/action/prepare" | "/api/action/confirm"
+        "/api/volume"
+            | "/api/launch"
+            | "/api/action/prepare"
+            | "/api/action/confirm"
+            | "/api/media"
+            | "/api/timer/cancel"
     ) {
         return error(404, "not_found");
     }
@@ -463,6 +544,32 @@ async fn dispatch(api: Arc<Api>, ip: IpAddr, r: Request<Incoming>, deadline: Ins
     };
     let body = all.to_bytes();
     match path {
+        "/api/media" => {
+            let Some(m) = json_object::<Media>(&body) else {
+                return error(400, "invalid_media");
+            };
+            let dry = api.mode == Mode::DryRun;
+            action_reply(
+                action(api, deadline, move || {
+                    crate::pc::media_before(m.action, dry, deadline)
+                })
+                .await,
+                "media_unavailable",
+            )
+        }
+        "/api/timer/cancel" => {
+            if json_object::<Empty>(&body).is_none() {
+                return error(400, "invalid_action");
+            }
+            if !api.live() || Instant::now() >= deadline {
+                return error(503, "action_unconfirmed");
+            }
+            if api.timer.cancel() {
+                success()
+            } else {
+                error(409, "timer_not_active")
+            }
+        }
         "/api/volume" => {
             let dry = api.mode == Mode::DryRun;
             let outcome = if let Ok(v) = serde_json::from_slice::<Volume>(&body) {
@@ -504,26 +611,37 @@ async fn dispatch(api: Arc<Api>, ip: IpAddr, r: Request<Incoming>, deadline: Ins
             error(410, "feature_removed")
         }
         "/api/action/prepare" => {
-            let Ok(v) = serde_json::from_slice::<Prepare>(&body) else {
+            let Some(v) = json_object::<Prepare>(&body) else {
                 return error(400, "invalid_action");
             };
-            if !power_name(&v.action) {
+            if !power_allowed(&v.action, v.delay_seconds) {
                 return error(400, "invalid_action");
             }
-            match api.prepare(ip, &v.action) {
+            match api.prepare(ip, &v.action, v.delay_seconds) {
                 Ok(c) => response(200, json!({"ok":true,"challenge":c,"expires_in":30})),
                 Err(_) => error(503, "try_again"),
             }
         }
         "/api/action/confirm" => {
-            let Ok(v) = serde_json::from_slice::<Confirm>(&body) else {
+            let Some(v) = json_object::<Confirm>(&body) else {
                 return error(400, "invalid_action");
             };
-            if !power_name(&v.action) || v.challenge.len() != 48 {
+            if !power_allowed(&v.action, v.delay_seconds) || v.challenge.len() != 48 {
                 return error(400, "invalid_action");
             }
-            if !api.consume(ip, &v.action, &v.challenge) {
+            if !api.consume(ip, &v.action, v.delay_seconds, &v.challenge) {
                 return error(409, "invalid_or_expired_challenge");
+            }
+            if let Some(seconds) = v.delay_seconds {
+                let serving = api.clone();
+                let rt = tokio::runtime::Handle::current();
+                return action_reply(
+                    action(api, deadline, move || {
+                        serving.schedule_timer(v.action, seconds, rt, deadline)
+                    })
+                    .await,
+                    "timer_unavailable",
+                );
             }
             let dry = api.mode == Mode::DryRun;
             action_reply(
@@ -566,6 +684,7 @@ mod tests {
     }
     #[test]
     fn expired_cancelled_or_busy_actions_cannot_reach_the_fake_device() {
+        let _isolated = CONTROL_TEST.lock().unwrap();
         let rt = crate::server::runtime().unwrap();
         rt.block_on(async {
             use std::sync::atomic::{AtomicUsize, Ordering};
@@ -642,13 +761,13 @@ mod tests {
         assert!(!a.authorized(None));
         assert!(!a.authorized(Some(b"Bearer another")));
         assert!(a.authorized(Some(b"Bearer an-example-only")));
-        let c = a.prepare(ip, "lock").unwrap();
-        assert!(!a.consume(other, "lock", &c));
-        assert!(a.consume(ip, "lock", &c));
-        assert!(!a.consume(ip, "lock", &c));
-        let c = a.prepare(ip, "shutdown").unwrap();
-        assert!(!a.consume(ip, "lock", &c));
-        let c = a.prepare(ip, "lock").unwrap();
+        let c = a.prepare(ip, "lock", None).unwrap();
+        assert!(!a.consume(other, "lock", None, &c));
+        assert!(a.consume(ip, "lock", None, &c));
+        assert!(!a.consume(ip, "lock", None, &c));
+        let c = a.prepare(ip, "shutdown", None).unwrap();
+        assert!(!a.consume(ip, "lock", None, &c));
+        let c = a.prepare(ip, "lock", None).unwrap();
         a.peers
             .lock()
             .unwrap()
@@ -658,11 +777,89 @@ mod tests {
             .as_mut()
             .unwrap()
             .issued = Instant::now() - Duration::from_secs(31);
-        assert!(!a.consume(ip, "lock", &c));
+        assert!(!a.consume(ip, "lock", None, &c));
         for _ in 0..6 {
             a.record_bad(ip)
         }
         assert!(!a.admit(ip));
         assert!(a.admit(other));
+    }
+}
+
+#[cfg(test)]
+mod controls127_status_tests {
+    use super::*;
+    #[test]
+    fn controls127_status_is_additive_and_new_actions_are_supported() {
+        let api = Api::new("fixture", Mode::DryRun);
+        let s = api.metrics();
+        assert_eq!(
+            s["capabilities"],
+            json!({"media":true,"sleep":true,"restart":true,"power_timer":true})
+        );
+        assert_eq!(s.get("power_timer"), Some(&Value::Null));
+        assert!(power_name("sleep") && power_name("restart"));
+        assert!(!power_name("hibernate"));
+    }
+}
+
+#[cfg(test)]
+mod controls127_confirm_tests {
+    use super::*;
+    #[test]
+    fn exact_delay_is_validated_and_ticket_cannot_be_repurposed() {
+        for d in [0, 1, 59, 61, 86_401, u32::MAX] {
+            assert!(!power_allowed("shutdown", Some(d)));
+        }
+        for d in [60, 900, 3600, 86_400] {
+            assert!(power_allowed("restart", Some(d)));
+        }
+        assert!(!power_allowed("lock", Some(60)));
+        for b in [
+            r#"{"action":"sleep","delay_seconds":null}"#,
+            r#"{"action":"sleep","delay_seconds":1.5}"#,
+            r#"{"action":"sleep","delay_seconds":-60}"#,
+            r#"["sleep",60]"#,
+            r#"{"action":"sleep","extra":0}"#,
+        ] {
+            assert!(json_object::<Prepare>(b.as_bytes()).is_none(), "{b}");
+        }
+        let a = Api::new("test", Mode::DryRun);
+        let ip = "127.0.0.1".parse().unwrap();
+        assert!(a.admit(ip));
+        let c = a.prepare(ip, "restart", Some(60)).unwrap();
+        assert!(!a.consume(ip, "restart", None, &c));
+        assert!(!a.consume(ip, "restart", Some(60), &c));
+        let c = a.prepare(ip, "restart", Some(60)).unwrap();
+        assert!(!a.consume(ip, "restart", Some(120), &c));
+        let c = a.prepare(ip, "restart", Some(60)).unwrap();
+        assert!(!a.consume(ip, "sleep", Some(60), &c));
+        let c = a.prepare(ip, "sleep", Some(120)).unwrap();
+        assert!(a.consume(ip, "sleep", Some(120), &c));
+        assert!(!a.consume(ip, "sleep", Some(120), &c));
+    }
+    #[test]
+    fn fixed_media_actions_only_and_cancel_requires_empty_object() {
+        for k in ["previous", "play_pause", "next"] {
+            let b = json!({"action":k}).to_string();
+            let m = json_object::<Media>(b.as_bytes()).unwrap();
+            assert!(crate::pc::media_before(
+                m.action,
+                true,
+                Instant::now() + Duration::from_secs(2)
+            )
+            .is_ok());
+            assert!(crate::pc::media_before(m.action, true, Instant::now()).is_err());
+        }
+        for b in [
+            r#"{"action":"volume"}"#,
+            r#"{"action":"next","code":0}"#,
+            r#"["next"]"#,
+        ] {
+            assert!(json_object::<Media>(b.as_bytes()).is_none());
+        }
+        assert!(json_object::<Empty>(b"{}").is_some());
+        assert!(json_object::<Empty>(b"[]").is_none());
+        assert!(json_object::<Empty>(br#"{"all":true}"#).is_none());
     }
 }

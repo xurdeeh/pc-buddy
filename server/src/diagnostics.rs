@@ -112,13 +112,35 @@ pub fn run() -> Result<String, String> {
   check(req("/api/volume",Some(json!({"muted":true}))).await?.0==200,"dry mute")?;
   check(req("/api/launch",Some(json!({"id":"not-allowed"}))).await?.0==400,"application allowlist")?;
   check(req("/api/launch",Some(json!({"id":"calculator"}))).await?.0==410,"retired legacy action")?;
-  for action in ["lock","shutdown"]{let (s,v)=req("/api/action/prepare",Some(json!({"action":action}))).await?;check(s==200,"prepare")?;
+  for action in ["lock","shutdown","sleep","restart"]{let (s,v)=req("/api/action/prepare",Some(json!({"action":action}))).await?;check(s==200,"prepare")?;
    let c=v["challenge"].as_str().ok_or("missing challenge")?;check(c.len()==48&&v["expires_in"]==30,"challenge schema")?;
    let f=json!({"action":action,"challenge":c});
    check(req("/api/action/confirm",Some(f.clone())).await?.0==200,"dry confirmation")?;
    check(req("/api/action/confirm",Some(f)).await?.0==409,"single-use")?;
   }
+  for key in ["previous","play_pause","next"] {check(req("/api/media",Some(json!({"action":key}))).await?.0==200,"dry media")?;}
+  check(req("/api/media",Some(json!({"action":"other"}))).await?.0==400,"media allowlist")?;
+  check(send(addr,&id.cert,host,"","/api/media",Some(json!({"action":"next"}))).await?.0==401,"media auth")?;
+  let plan=json!({"action":"sleep","delay_seconds":60});
+  let (s,v)=req("/api/action/prepare",Some(plan.clone())).await?;check(s==200,"timer prepare")?;
+  let c=v["challenge"].as_str().ok_or("missing timer challenge")?;
+  check(req("/api/action/confirm",Some(json!({"action":"sleep","delay_seconds":120,"challenge":c}))).await?.0==409,"delay mismatch")?;
+  let (_,v)=req("/api/action/prepare",Some(plan.clone())).await?;
+  let confirm=json!({"action":"sleep","delay_seconds":60,"challenge":v["challenge"]});
+  check(req("/api/action/confirm",Some(confirm)).await?.0==200,"timer scheduled")?;
+  let (_,v)=req("/api/status",None).await?;
+  check(v["power_timer"]["action"]=="sleep" && v["power_timer"]["remaining_seconds"].as_u64().is_some_and(|s|(1..=60).contains(&s)),"active timer")?;
+  let (_,v)=req("/api/action/prepare",Some(plan)).await?;
+  check(req("/api/action/confirm",Some(json!({"action":"sleep","delay_seconds":60,"challenge":v["challenge"]}))).await?.0==409,"timer not replaced")?;
+  check(req("/api/timer/cancel",Some(json!({}))).await?.0==200,"timer cancelled")?;
+  let (_,v)=req("/api/status",None).await?; check(v.get("power_timer").is_some_and(Value::is_null),"fresh cancellation")?;
   let _=stop.send(());task.await.map_err(|_|"test worker")??;
+  let sock=TcpListener::bind((host,0)).map_err(|_|"test bind")?;let read_addr=sock.local_addr().map_err(|_|"test address")?;
+  let (stop,rx)=tokio::sync::oneshot::channel();let task=tokio::spawn(server::serve(sock,server::Origin::TestLoop,server::tls(&id)?,api::Api::new(&id.token,api::Mode::ReadOnlyMetrics),rx));
+  for (p,body) in [("/api/media",json!({"action":"next"})),("/api/action/prepare",json!({"action":"sleep"})),("/api/action/confirm",json!({"action":"restart","challenge":"x"})),("/api/timer/cancel",json!({}))]{
+      check(send(read_addr,&id.cert,host,&id.token,p,Some(body)).await?.0==403,"read-only cannot control")?;
+  }
+  let _=stop.send(());task.await.map_err(|_|"read-only test worker")??;
   Ok(format!("Pocket PC Remote {} — OK\r\nTLS 1.3, незнакомый сертификат и неверный SAN отклонены; токен обязателен. Проверены допустимые ID, формат JSON, пробное изменение звука, отказ для удалённых приложений, подтверждение действий и повторное использование подтверждения. Никакие действия не выполнены.\r\nТестовый снимок (не показания компьютера): {}\r\nПроверка нативного окна и тестового QR завершена.\r\n",env!("CARGO_PKG_VERSION"),v))
  })
 }
