@@ -27,6 +27,7 @@ const COPY: u16 = 101;
 const REVEAL: u16 = 102;
 const SUMMARY: u16 = 103;
 const CHECK_UPDATE: u16 = 104;
+const CANCEL_TIMER: u16 = 105;
 const UPDATE_TIMER: usize = 3;
 const UPDATE_DONE: u32 = WM_APP + 32;
 use crate::update_watch::{self, Action, Click, Status, Watch};
@@ -101,6 +102,7 @@ impl Reveal {
 }
 fn button_name(id: u16, mode: Reveal) -> &'static str {
     match (id, mode) {
+        (CANCEL_TIMER, _) => "Отменить",
         (REVEAL, Reveal::Hidden) => "Показать QR",
         (REVEAL, Reveal::Qr) => "Показать код",
         (REVEAL, Reveal::Text) => "Скрыть код",
@@ -176,6 +178,7 @@ impl Invite {
 }
 struct State {
     live: Live,
+    timer: Cell<Option<UiTimer>>,
     hot: Cell<HWND>,
     updates: RefCell<Watch>,
     update_notice: Cell<bool>,
@@ -391,7 +394,7 @@ fn layout_dpi(native: u32, w: i32, h: i32) -> u32 {
     }
     native
         .min((w as u32 * 96 / 710).max(64))
-        .min((h as u32 * 96 / 488).max(64))
+        .min((h as u32 * 96 / 552).max(64))
 }
 fn dpi(hwnd: HWND) -> u32 {
     unsafe {
@@ -499,12 +502,19 @@ unsafe fn update_accessible(hwnd: HWND, v: &Reading) {
     let network = state.as_ref().map_or("Домашняя сеть недоступна", |s| {
         s.invite.borrow().spoken_network()
     });
+    let fan = |v: Option<u32>| v.map_or_else(String::new, |n| format!(", вентилятор {n} об/мин"));
+    let timer = state
+        .as_ref()
+        .and_then(|s| s.timer.get())
+        .map_or_else(String::new, |t| format!(" {}.", t.label()));
     let text = format!(
-        "{network}. {}. ЦП {}, {}. ГП {}. ОЗУ {}. Видеопамять {}. {hint}",
+        "{network}. {}. ЦП {}, {}{}. ГП {}{}. ОЗУ {}. Видеопамять {}.{timer} {hint}",
         v.text(),
         percent(v.cpu),
         temp(v.ct),
+        fan(v.cpu_fan),
         g,
+        fan(v.gpu_fan),
         memory(v.ram),
         memory(v.vram)
     );
@@ -596,6 +606,8 @@ extern "system" {
 extern "system" {
     fn TrackMouseEvent(t: *mut MouseWatch) -> i32;
     fn IsWindowEnabled(h: HWND) -> i32;
+    fn GetFocus() -> HWND;
+    fn SetFocus(h: HWND) -> HWND;
 }
 unsafe fn set_hot(s: &State, next: HWND) {
     let old = s.hot.replace(next);
@@ -716,6 +728,17 @@ unsafe fn paint_frame(hwnd: HWND, dc: HDC, area: RECT, s: &State) {
     }
     let mut r: RECT = zeroed();
     GetClientRect(hwnd, &mut r);
+    let footer_timer = timer_box(r.right, r.bottom, d);
+    if let Some(t) = s.timer.get().filter(|_| {
+        area.left >= footer_timer.left
+            && area.top >= footer_timer.top
+            && area.right <= footer_timer.right
+            && area.bottom <= footer_timer.bottom
+    }) {
+        // A countdown tick never repaints the QR, sensors or the rest of the window.
+        paint_timer(dc, r.right, r.bottom, d, t, false);
+        return;
+    }
     let mem = CreateCompatibleDC(dc);
     if mem.is_null() {
         paint(hwnd, dc, s);
@@ -745,6 +768,41 @@ unsafe fn paint_frame(hwnd: HWND, dc: HDC, area: RECT, s: &State) {
     DeleteObject(bmp);
     DeleteDC(mem);
 }
+unsafe fn set_panel_timer(hwnd: HWND, s: &State, next: Option<UiTimer>) {
+    let old = s.timer.replace(next);
+    if old == next {
+        return;
+    }
+    if old.is_some() != next.is_some() {
+        let control = GetDlgItem(hwnd, CANCEL_TIMER as i32);
+        if !control.is_null() {
+            if next.is_none() && GetFocus() == control {
+                let fallback = GetDlgItem(hwnd, COPY as i32);
+                if !fallback.is_null() {
+                    SetFocus(fallback);
+                }
+            }
+            ShowWindow(control, if next.is_some() { SW_SHOWNA } else { SW_HIDE });
+        }
+        layout(hwnd, s);
+        update_accessible(hwnd, &s.live.value.get());
+        InvalidateRect(hwnd, null(), 0);
+    } else {
+        let mut r: RECT = zeroed();
+        GetClientRect(hwnd, &mut r);
+        InvalidateRect(hwnd, &timer_box(r.right, r.bottom, dpi(hwnd)), 0);
+    }
+}
+/// Only reads a cheap in-process snapshot when the real panel is on screen.
+unsafe fn sync_panel_timer(hwnd: HWND, s: &State) {
+    if s.smoke || s.live.closed.get() || IsWindowVisible(hwnd) == 0 {
+        return;
+    }
+    let next = crate::api::active_power_timer()
+        .and_then(|timer| UiTimer::new(&timer.action, timer.remaining_seconds));
+    set_panel_timer(hwnd, s, next);
+}
+
 unsafe fn show_panel(hwnd: HWND, s: &State) {
     refresh_invite(hwnd, s);
     if s.smoke {
@@ -779,6 +837,7 @@ unsafe fn show_panel(hwnd: HWND, s: &State) {
             s.live.tick(hwnd);
             SetTimer(hwnd, ANIM, s.live.next_tick_ms(), None);
         }
+        sync_panel_timer(hwnd, s);
     }
 }
 unsafe fn hide_panel(hwnd: HWND, s: &State) {
@@ -922,7 +981,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 );
                 return 1;
             }
-            if it.ty == 4 && [COPY, REVEAL, CHECK_UPDATE].contains(&(it.id as u16)) {
+            if it.ty == 4 && [COPY, REVEAL, CHECK_UPDATE, CANCEL_TIMER].contains(&(it.id as u16)) {
                 let id = it.id as u16;
                 let (caption, accent) = if id == CHECK_UPDATE {
                     let w = s.updates.borrow();
@@ -1010,6 +1069,31 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 return 0;
             }
             let id = wp as u16;
+            if id == CANCEL_TIMER {
+                let button = GetDlgItem(hwnd, id as i32);
+                if s.smoke
+                    || button.is_null()
+                    || button != lp as HWND
+                    || IsWindowVisible(button) == 0
+                    || IsWindowEnabled(button) == 0
+                    || s.timer.get().is_none()
+                {
+                    return 0;
+                }
+                let cancelled = crate::api::cancel_local_power_timer();
+                if s.notice.get() != NO_TRAY {
+                    s.update_notice.set(false);
+                    s.notice.set(if cancelled {
+                        "Таймер отменён."
+                    } else {
+                        "Таймер уже не активен."
+                    });
+                }
+                sync_panel_timer(hwnd, s);
+                update_accessible(hwnd, &s.live.value.get());
+                InvalidateRect(hwnd, null(), 0);
+                return 0;
+            }
             if id == CHECK_UPDATE {
                 let button = GetDlgItem(hwnd, id as i32);
                 if s.smoke
@@ -1147,6 +1231,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_TIMER if wp == ANIM => {
             if !s.smoke && !s.live.closed.get() {
                 refresh_invite(hwnd, s);
+                sync_panel_timer(hwnd, s);
                 s.live.tick(hwnd);
                 SetTimer(hwnd, ANIM, s.live.next_tick_ms(), None);
             }
@@ -1248,7 +1333,7 @@ unsafe fn test_button_feedback(parent: HWND, s: &State) -> Result<(), String> {
             Ok(color)
         }
     };
-    for id in [REVEAL, COPY, CHECK_UPDATE] {
+    for id in [REVEAL, COPY, CHECK_UPDATE, CANCEL_TIMER] {
         let b = GetDlgItem(parent, id as i32);
         if b.is_null() {
             return Err("Не найдена кнопка PC Buddy".into());
@@ -1368,7 +1453,22 @@ unsafe fn accessible_summary(hwnd: HWND) -> Result<String, String> {
     Ok(value)
 }
 unsafe fn gui_smoke(hwnd: HWND, s: &State) -> Result<(), String> {
+    set_panel_timer(hwnd, s, UiTimer::new("shutdown", 1782));
     test_button_feedback(hwnd, s)?;
+    let cancel = GetDlgItem(hwnd, CANCEL_TIMER as i32);
+    let check = GetDlgItem(hwnd, CHECK_UPDATE as i32);
+    if IsWindowVisible(cancel) == 0 || GetNextDlgTabItem(hwnd, check, 0) != cancel {
+        return Err("Кнопка отмены не отображена или пропущена при навигации Tab".into());
+    }
+    let summary = GetDlgItem(hwnd, SUMMARY as i32);
+    let spoken = accessible_summary(summary)?;
+    if !spoken.contains("29:42") || !spoken.contains("1200 об/мин") {
+        return Err("Таймер или обороты не доступны через MSAA".into());
+    }
+    set_panel_timer(hwnd, s, None);
+    if IsWindowVisible(cancel) != 0 || GetNextDlgTabItem(hwnd, check, 0) == cancel {
+        return Err("Неактивная кнопка отмены осталась в окне или навигации Tab".into());
+    }
     let old_notice = s.notice.replace("Запуск с Windows выключен.");
     let control = GetDlgItem(hwnd, CHECK_UPDATE as i32);
     let read = || {
@@ -1487,7 +1587,13 @@ unsafe fn gui_smoke(hwnd: HWND, s: &State) -> Result<(), String> {
     SendMessageW(btn, WM_KEYUP, 0x20, 0);
     let data = s.invite.borrow();
     let code = data.code.as_ref().ok_or("Нет QR после нажатия")?;
-    let q = qrbox(r.right, r.bottom, dpi(hwnd), code.width());
+    let q = qrbox(
+        r.right,
+        r.bottom,
+        dpi(hwnd),
+        code.width(),
+        s.timer.get().is_some(),
+    );
     let was_hidden = GetPixel(dc, q.left - 2 * q.step, q.top - 2 * q.step) != WHITE;
     SendMessageW(hwnd, WM_PRINTCLIENT, dc as WPARAM, 0);
     // Read every module back from the actual window paint, plus the 4-module quiet zone.
@@ -1576,6 +1682,7 @@ fn run_mode(
     };
     let state = Box::new(State {
         live: Live::new(smoke),
+        timer: Cell::new(None),
         hot: Cell::new(null_mut()),
         demo_button_flags: 0,
         schedule: Cell::new(None),
@@ -1628,7 +1735,7 @@ fn run_mode(
         }
         let _class = Unregister(atom != 0, &class, instance);
         let d = GetDpiForSystem().max(96);
-        let mut wr = rect(0, 0, px(d, 960), px(d, 548));
+        let mut wr = rect(0, 0, px(d, 960), px(d, 590));
         let style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
         AdjustWindowRectExForDpi(&mut wr, style, 0, WS_EX_CONTROLPARENT, d);
         let available = work_area(null_mut());
@@ -1682,12 +1789,16 @@ fn run_mode(
             (REVEAL, button_name(REVEAL, Reveal::Hidden)),
             (COPY, button_name(COPY, Reveal::Hidden)),
             (CHECK_UPDATE, &*Status::Idle.caption()),
+            (CANCEL_TIMER, "Отменить таймер питания"),
         ] {
             let btn = CreateWindowExW(
                 0,
                 wide("BUTTON").as_ptr(),
                 wide(text).as_ptr(),
-                WS_CHILD | WS_TABSTOP | BS_OWNERDRAW as u32 | WS_VISIBLE,
+                WS_CHILD
+                    | WS_TABSTOP
+                    | BS_OWNERDRAW as u32
+                    | if id == CANCEL_TIMER { 0 } else { WS_VISIBLE },
                 0,
                 0,
                 5,
@@ -1854,7 +1965,7 @@ pub fn self_test() -> Result<(), String> {
 pub fn preview(path: &std::path::Path) -> Result<(), String> {
     use std::io::Write;
     const W: i32 = 960;
-    const H: i32 = 548;
+    const H: i32 = 590;
     if !path
         .extension()
         .and_then(|e| e.to_str())
@@ -1864,6 +1975,14 @@ pub fn preview(path: &std::path::Path) -> Result<(), String> {
     }
     let state = State {
         live: Live::new(true),
+        // Static synthetic state only, never inspect a live timer from a preview.
+        timer: Cell::new(
+            if std::env::var("PC_BUDDY_DEMO_POWER_TIMER").as_deref() == Ok("active") {
+                UiTimer::new("shutdown", 1782)
+            } else {
+                None
+            },
+        ),
         hot: Cell::new(null_mut()),
         updates: RefCell::new({
             let mut w = Watch::default();

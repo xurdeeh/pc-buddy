@@ -17,6 +17,8 @@ struct Reading {
     gpu: Option<f64>,
     ct: Option<f64>,
     gt: Option<f64>,
+    cpu_fan: Option<u32>,
+    gpu_fan: Option<u32>,
     ram: Option<(u64, u64)>,
     vram: Option<(u64, u64)>,
     gpu_stale: bool,
@@ -25,6 +27,8 @@ impl Reading {
     fn parse(v: &serde_json::Value) -> Self {
         let pct = |k: &str| v[k].as_f64().filter(|n| (0.0..=100.0).contains(n));
         let temp = |k: &str| v[k].as_f64().filter(|n| (-40.0..=150.).contains(n));
+        // Only use explicit tachometer readings; a stopped fan (0 RPM) is valid.
+        let rpm = |k: &str| v[k].as_u64().filter(|n| *n <= 100_000).map(|n| n as u32);
         let mem = |a: &str, b: &str| {
             v[a].as_u64()
                 .zip(v[b].as_u64())
@@ -39,6 +43,8 @@ impl Reading {
             gpu: pct("gpu_percent").filter(|_| !gpu_stale),
             ct: temp("cpu_temp_c"),
             gt: temp("gpu_temp_c").filter(|_| !gpu_stale),
+            cpu_fan: rpm("cpu_fan_rpm"),
+            gpu_fan: rpm("gpu_fan_rpm").filter(|_| !gpu_stale),
             ram: mem("ram_used_bytes", "ram_total_bytes"),
             vram: mem("vram_used_bytes", "vram_total_bytes").filter(|_| !gpu_stale),
         }
@@ -50,6 +56,8 @@ impl Reading {
             gpu: Some(32.),
             ct: Some(46.),
             gt: Some(48.),
+            cpu_fan: Some(1200),
+            gpu_fan: Some(950),
             ram: Some((11489037517, 34359738368)),
             vram: Some((4294967296, 12884901888)),
         }
@@ -81,6 +89,35 @@ impl Reading {
         }
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct UiTimer {
+    verb: &'static str,
+    seconds: u64,
+}
+impl UiTimer {
+    fn new(action: &str, seconds: u64) -> Option<Self> {
+        if seconds > 86_400 {
+            return None;
+        }
+        let verb = match action {
+            "shutdown" => "Выключение",
+            "restart" => "Перезагрузка",
+            "sleep" => "Сон",
+            _ => return None,
+        };
+        Some(Self { verb, seconds })
+    }
+    fn label(self) -> String {
+        let n = self.seconds;
+        let (h, m, s) = (n / 3600, (n / 60) % 60, n % 60);
+        if h == 0 {
+            format!("{} через {m:02}:{s:02}", self.verb)
+        } else {
+            format!("{} через {h}:{m:02}:{s:02}", self.verb)
+        }
+    }
+}
+
 struct Live {
     value: Cell<Reading>,
     closed: Cell<bool>,
@@ -192,17 +229,17 @@ impl Live {
     }
 }
 fn lower_y(h: i32, d: u32) -> i32 {
-    (h * 54 / 100).clamp(px(d, 263), px(d, 325))
+    (h * 53 / 100).clamp(px(d, 285), px(d, 325))
 }
 fn face_box(d: u32) -> RECT {
     let k = |v| px(d, v);
     rect(k(30), k(81), k(208), k(150))
 }
-fn geom(w: i32, h: i32, d: u32) -> (RECT, RECT, [RECT; 2]) {
+fn geom(w: i32, h: i32, d: u32, timer: bool) -> (RECT, RECT, [RECT; 2]) {
     let k = |v| px(d, v);
     let pad = k(32);
     let y = lower_y(h, d);
-    let bottom = h - k(41);
+    let bottom = h - k(if timer { 88 } else { 41 });
     let l = rect(pad, y + k(12), w * 36 / 100, bottom);
     let q = rect(w * 38 / 100, y + k(8), w * 66 / 100, bottom - k(2));
     let x = w * 68 / 100;
@@ -210,6 +247,12 @@ fn geom(w: i32, h: i32, d: u32) -> (RECT, RECT, [RECT; 2]) {
     let first = rect(x, cy, w - pad, cy + k(33));
     let second = rect(x, cy + k(40), w - pad, cy + k(73));
     (l, q, [second, first])
+}
+fn timer_box(w: i32, h: i32, d: u32) -> RECT {
+    rect(px(d, 32), h - px(d, 84), w - px(d, 32), h - px(d, 36))
+}
+fn cancel_box(h: i32, d: u32) -> RECT {
+    rect(px(d, 300), h - px(d, 77), px(d, 410), h - px(d, 43))
 }
 fn check_box(w: i32, d: u32) -> RECT {
     rect(w - px(d, 210), px(d, 16), w - px(d, 32), px(d, 47))
@@ -284,11 +327,12 @@ unsafe fn layout(hwnd: HWND, s: &State) {
     let d = dpi(hwnd);
     let mut r: RECT = zeroed();
     GetClientRect(hwnd, &mut r);
-    let [copy, reveal] = geom(r.right, r.bottom, d).2;
+    let [copy, reveal] = geom(r.right, r.bottom, d, s.timer.get().is_some()).2;
     for (id, b) in [
         (COPY, copy),
         (REVEAL, reveal),
         (CHECK_UPDATE, check_box(r.right, d)),
+        (CANCEL_TIMER, cancel_box(r.bottom, d)),
     ] {
         let child = GetDlgItem(hwnd, id as i32);
         if !child.is_null() {
@@ -320,8 +364,8 @@ struct QrBox {
     top: i32,
     step: i32,
 }
-fn qrbox(w: i32, h: i32, d: u32, count: usize) -> QrBox {
-    let a = geom(w, h, d).1;
+fn qrbox(w: i32, h: i32, d: u32, count: usize, timer: bool) -> QrBox {
+    let a = geom(w, h, d, timer).1;
     let n = count as i32;
     let st = ((a.right - a.left - px(d, 8))
         .min(a.bottom - a.top - px(d, 8))
@@ -360,7 +404,7 @@ unsafe fn panel(
     let pad = k(32);
     let y = lower_y(h, d);
     let fg = MINT;
-    let (intro, qr, btn) = geom(w, h, d);
+    let (intro, qr, btn) = geom(w, h, d, s.timer.get().is_some());
     brush(dc, &rect(0, 0, w, h), BG);
     if let Some(ref a) = g {
         a.pill(
@@ -511,12 +555,26 @@ unsafe fn panel(
             fg
         };
         draw(
-            rect(base, top + k(70), end, y - k(23)),
+            rect(base, top + k(69), end, (top + k(94)).min(y - k(23))),
             &sub,
             if i < 2 { 19 } else { 16 },
             if i < 2 { 600 } else { 450 },
             if i < 2 { tempcol } else { MUTED },
         );
+        let fan = match i {
+            0 => v.cpu_fan,
+            1 => v.gpu_fan,
+            _ => None,
+        };
+        if let Some(rpm) = fan {
+            draw(
+                rect(base, top + k(93), end, y - k(21)),
+                &format!("✣  {rpm} об/мин"),
+                14,
+                450,
+                MUTED,
+            );
+        }
         let ratio = if i < 2 {
             per.map(|p| p / 100.)
         } else {
@@ -565,7 +623,7 @@ unsafe fn panel(
             MUTED,
         );
         if let Some(code) = data.code.as_ref().filter(|_| s.render_mode() == Reveal::Qr) {
-            let q = qrbox(w, h, d, code.width());
+            let q = qrbox(w, h, d, code.width(), s.timer.get().is_some());
             let n = code.width() as i32;
             let (x, yy, st) = (q.left, q.top, q.step);
             let a = rect(x - 4 * st, yy - 4 * st, x + (n + 4) * st, yy + (n + 4) * st);
@@ -676,6 +734,9 @@ unsafe fn panel(
             );
         }
     }
+    if let Some(timer) = s.timer.get() {
+        paint_timer(dc, w, h, d, timer, include_buttons);
+    }
     brush(dc, &rect(pad, h - k(35), w - pad, h - k(35) + 1), RULE);
     draw(
         rect(pad, h - k(31), w - pad, h - k(5)),
@@ -686,9 +747,107 @@ unsafe fn panel(
     );
 }
 
+unsafe fn paint_timer(dc: HDC, w: i32, h: i32, d: u32, timer: UiTimer, include_button: bool) {
+    let k = |v| px(d, v);
+    let r = timer_box(w, h, d);
+    brush(dc, &r, BG);
+    brush(dc, &rect(r.left, r.top, r.right, r.top + 1), RULE);
+    let cancel = cancel_box(h, d);
+    let flags = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
+    label(
+        dc,
+        rect(r.left, r.top, r.left + k(24), r.bottom),
+        "◷",
+        k(21),
+        550,
+        MINT,
+        flags,
+        false,
+    );
+    label(
+        dc,
+        rect(r.left + k(28), r.top, cancel.left - k(8), r.bottom),
+        &timer.label(),
+        k(16),
+        650,
+        MINT,
+        flags,
+        false,
+    );
+    label(
+        dc,
+        rect(cancel.right + k(10), r.top, r.right, r.bottom),
+        "Таймер запущен с телефона",
+        k(13),
+        450,
+        MUTED,
+        flags | DT_RIGHT,
+        false,
+    );
+    if include_button {
+        button(dc, cancel, CANCEL_TIMER, "Отменить", 0, d);
+    }
+}
+
 #[cfg(test)]
 mod signal_tests {
     use super::*;
+    #[test]
+    fn fan_rpm_accepts_real_zero_only_when_valid_and_fresh() {
+        let v = Reading::parse(&serde_json::json!({"cpu_fan_rpm":0,"gpu_fan_rpm":950}));
+        assert_eq!((v.cpu_fan, v.gpu_fan), (Some(0), Some(950)));
+        for bad in [
+            serde_json::json!(-1),
+            serde_json::json!(100_001),
+            serde_json::json!("950"),
+            serde_json::json!(12.5),
+            serde_json::Value::Null,
+        ] {
+            let v = Reading::parse(&serde_json::json!({"cpu_fan_rpm":bad, "gpu_fan_rpm":bad}));
+            assert_eq!((v.cpu_fan, v.gpu_fan), (None, None));
+        }
+        let v = Reading::parse(
+            &serde_json::json!({"gpu_fan_rpm":950, "cpu_fan_rpm":1200, "gpu_sample_age_ms":GPU_STALE_MS}),
+        );
+        assert_eq!((v.cpu_fan, v.gpu_fan), (Some(1200), None));
+        let v = Reading::parse(&serde_json::json!({}));
+        assert_eq!((v.cpu_fan, v.gpu_fan), (None, None));
+    }
+
+    #[test]
+    fn timer_text_includes_action_and_seconds_without_rounding() {
+        for (action, secs, label) in [
+            ("shutdown", 1782, "Выключение через 29:42"),
+            ("sleep", 3605, "Сон через 1:00:05"),
+            ("restart", 0, "Перезагрузка через 00:00"),
+        ] {
+            assert_eq!(UiTimer::new(action, secs).unwrap().label(), label);
+        }
+        assert!(UiTimer::new("other", 60).is_none());
+        assert!(UiTimer::new("sleep", 86401).is_none());
+    }
+    #[test]
+    fn timer_geometry_leaves_room_for_qr_and_existing_notice() {
+        for (w, h, native) in [
+            (960, 590, 96),
+            (710, 488, 96),
+            (1000, 510, 192),
+            (1340, 680, 144),
+        ] {
+            let d = layout_dpi(native, w, h);
+            let (_, q0, _) = geom(w, h, d, false);
+            let (_, q1, controls) = geom(w, h, d, true);
+            let timer = timer_box(w, h, d);
+            assert!(q0.bottom > q1.bottom && q1.bottom <= timer.top);
+            assert!(
+                controls[0].bottom <= timer.top && controls[1].top - px(d, 67) >= lower_y(h, d)
+            );
+            assert!(timer.bottom <= h - px(d, 35));
+            let q = qrbox(w, h, d, 77, true);
+            assert!(q.left - 4 * q.step >= q1.left && q.top - 4 * q.step >= q1.top);
+        }
+    }
+
     #[test]
     fn state_logic() {
         let mut v = Reading::default();
@@ -739,7 +898,7 @@ mod signal_tests {
         assert_eq!(decimal((1u64 << 30) as f64 / 1073741824.), "1");
         for (w, h, d) in [(1340, 680, 144), (1000, 510, 192), (750, 488, 120)] {
             let d = layout_dpi(d, w, h);
-            let (_, qr, b) = geom(w, h, d);
+            let (_, qr, b) = geom(w, h, d, false);
             assert!(b[0].bottom <= h - px(d, 36) && b[1].top - px(d, 67) >= lower_y(h, d));
             assert!(qr.bottom <= h && qr.top < qr.bottom);
         }
@@ -749,9 +908,9 @@ mod signal_tests {
         for d in [96, 120, 144, 192] {
             let w = px(d, 750);
             let h = px(d, 500);
-            let q = qrbox(w, h, d, 77);
+            let q = qrbox(w, h, d, 77, false);
             assert!(q.step >= 1);
-            let (_, region, bb) = geom(w, h, d);
+            let (_, region, bb) = geom(w, h, d, false);
             assert!(q.left - 4 * q.step >= region.left && q.top - 4 * q.step >= region.top);
             assert!(bb[1].top < bb[0].top && bb[1].right <= w);
         }
