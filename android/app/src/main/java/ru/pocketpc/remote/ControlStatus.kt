@@ -13,10 +13,6 @@ internal object ControlStatus {
         val n=when(raw){is Int->raw.toLong();is Long->raw;else->return null}
         return n.takeIf{it in 0..max.toLong()}?.toInt()
     }
-    fun fanRpm(status:JSONObject?,kind:String):Int? {
-        if(status==null || kind !in setOf("cpu","gpu") || (kind=="gpu" && gpuStale(status)))return null
-        return integer(status.opt(kind+"_fan_rpm"),100000)
-    }
     fun timer(status:JSONObject?):TimerReading? {
         val t=status?.optJSONObject("power_timer")?:return null
         val action=(t.opt("action") as? String)?.takeIf{it in timed}?:return null

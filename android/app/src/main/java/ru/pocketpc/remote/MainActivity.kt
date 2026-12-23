@@ -287,13 +287,6 @@ class MainActivity:Activity() {
         fun tile(label:String,k:String)=column().apply{background=shape(panel,16,line);setPadding(d(14),d(12),d(14),d(13))
             addView(text(label,14,muted,true));space(this,8);val v=text("—",if(k=="cpu"||k=="gpu")32 else 24,fg,true);fields[k]=v;addView(v)
             val detail=text("Нет данных",if(k=="cpu"||k=="gpu")18 else 14,if(k=="cpu"||k=="gpu")accent else muted,true);fields[k+"Hint"]=detail;addView(detail)
-            if(k=="cpu"||k=="gpu"){
-                val fan=text("",12,muted).apply{
-                    visibility=View.GONE;setPadding(0,d(5),0,0)
-                    val glyph=getDrawable(R.drawable.ic_control_fan)?.mutate()
-                    glyph?.setTint(muted);glyph?.setBounds(0,0,d(14),d(14));setCompoundDrawablesRelative(glyph,null,null,null);compoundDrawablePadding=d(4)
-                };fields[k+"Fan"]=fan;addView(fan)
-            }
             if(k=="ram"||k=="vram"){space(this,10);val m=SignalMeter(this@MainActivity);meters[k]=m;addView(m,LinearLayout.LayoutParams(-1,d(4)))}
         }
         weighted(r,tile(a,ka));gap(r,8);weighted(r,tile(b,kb));page.addView(r)
@@ -307,15 +300,6 @@ class MainActivity:Activity() {
         fun util(k:String){fields[k]?.text=n(j,k+"_percent")?.let{it.toInt().toString()+"%"}?:"—";fields[k+"Hint"]?.text=n(j,k+"_temp_c")?.let{it.toInt().toString()+" °C"}?:"Нет датчика"}
         fun mem(k:String){val used=n(j,k+"_used_bytes");val total=n(j,k+"_total_bytes");fields[k]?.text=used?.let{f(it/1073741824)}?:"—";fields[k+"Hint"]?.text=total?.let{"из "+f(it/1073741824).removeSuffix(",0")+" ГиБ"}?:"Нет данных";meters[k]?.value=if(used!=null && total!=null && total>0)(used/total).toFloat() else 0f}
         util("cpu");util("gpu");mem("ram");mem("vram")
-        for(k in listOf("cpu","gpu")){
-            val rpm=ControlStatus.fanRpm(j,k)
-            fields[k+"Fan"]?.apply{
-                val reported=j.has(k+"_fan_rpm")
-                visibility=if(reported)View.VISIBLE else View.GONE
-                text=when{rpm!=null->"$rpm об/мин";reported->"Обороты: —";else->""}
-                contentDescription=if(reported)"Вентилятор "+(if(k=="cpu")"ЦП" else "ГП")+", "+(rpm?.let{"$it об/мин"}?:"нет данных об оборотах") else null
-            }
-        }
         val v=n(j,"volume_percent");if(!dragging){volLabel.text=v?.let{getString(R.string.volume_percent,it.toInt())}?:"—";volume.progress=v?.toInt()?:0}
         val m=j.opt("muted") as? Boolean;mute.text=when(m){true->"Включить звук";false->"Выключить звук";null->"Звук недоступен"}
         if(gpuStale(j)){
@@ -341,7 +325,7 @@ class MainActivity:Activity() {
     }
     private fun offline(msg:String,error:Boolean=true){
         connected=false;snapshot=null;face.mood=Mood.OFFLINE;emotion.text=if(error)"ПК недоступен" else "Ищем ПК";emotion.setTextColor(muted);dot.setTextColor(muted);meters.values.forEach{it.value=0f};status.visibility=View.VISIBLE;val label=if(wakingUntil>now())"Ожидаем ПК" else if(error)"Нет связи" else "Подключение";if(badge.text!=label)badge.text=label;retryTop.visibility=if(error)View.VISIBLE else View.GONE;badge.setTextColor(if(wakingUntil>now())accent else if(error)warn else muted);status.text=if(wakingUntil>now())"Проверяем, когда ПК ответит по защищённому соединению…" else msg
-        fields.forEach{(k,v)->if(k.endsWith("Fan")){v.visibility=View.GONE;v.text="";v.contentDescription=null}else v.text=if(k.endsWith("Hint"))"Нет данных" else "—"}
+        fields.forEach{(k,v)->v.text=if(k.endsWith("Hint"))"Нет данных" else "—"}
         volLabel.text="—";volume.progress=0;mute.text="Звук недоступен";enable()
     }
     private fun acceptReady(source:AppUpdate.Source,candidate:UpdateInfo?){offers.set(source,candidate);renderUpdate()}

@@ -71,7 +71,7 @@ class Controls127ScreenTest {
             export("127-timer.png",dlg);dlg.dismiss()
         } finally {ctl.pause().stop().destroy()}
     }
-    @Test fun featureVisibilityTracksPairedServerAndMissingSensorNeverLooksStopped(){
+    @Test fun featureVisibilityTracksPairedServerAndIgnoresLegacyFanMetrics(){
         val ctl=Robolectric.buildActivity(MainActivity::class.java).setup();val a=ctl.get()
         try{
             invoke(a,"dashboard");val root=a.findViewById<View>(android.R.id.content)
@@ -79,7 +79,7 @@ class Controls127ScreenTest {
             assertTrue(find(root,"Выключить").isEnabled);assertFalse(nodes(root).any{it.isShown && it.contentDescription=="Следующий трек"})
             val j=status();invoke(a,"update",JSONObject::class.java to j)
             for(label in listOf("Предыдущий трек","Воспроизведение или пауза","Следующий трек","Сон","Перезагрузить","Таймер"))assertTrue(label,find(root,label).isEnabled)
-            assertNotNull(find(root,"0 об/мин"));assertNotNull(find(root,"950 об/мин"))
+            assertTrue(nodes(root).none{it is TextView && it.isShown && ("об/мин" in it.text || "Обороты" in it.text)})
             j.remove("cpu_fan_rpm");j.put("gpu_sample_age_ms",10000);j.put("power_timer",JSONObject("""{"action":"sleep","remaining_seconds":1782}"""))
             invoke(a,"update",JSONObject::class.java to j)
             assertTrue(nodes(root).none{it is TextView && it.isShown && "об/мин" in it.text})

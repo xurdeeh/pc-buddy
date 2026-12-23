@@ -131,11 +131,13 @@ class ProtocolTest {
         assertFalse(ControlStatus.supports(JSONObject("""{"capabilities":{"media":"true"}}"""),"media"))
         assertTrue(ControlStatus.supports(JSONObject("""{"capabilities":{"media":true}}"""),"media"))
         val status=JSONObject("""{"cpu_fan_rpm":0,"gpu_fan_rpm":1550,"power_timer":{"action":"shutdown","remaining_seconds":1782}}""")
-        assertEquals(0,ControlStatus.fanRpm(status,"cpu"));assertEquals(1550,ControlStatus.fanRpm(status,"gpu"))
         assertEquals(1782,ControlStatus.timer(status)?.seconds)
-        status.put("cpu_fan_rpm",100000);assertEquals(100000,ControlStatus.fanRpm(status,"cpu"))
-        for(value in listOf<Any>("100",123.5,-1,100001,JSONObject.NULL)){status.put("cpu_fan_rpm",value);assertNull(ControlStatus.fanRpm(status,"cpu"))}
-        status.put("gpu_sample_age_ms",11000);assertNull(ControlStatus.fanRpm(status,"gpu"))
+        for(value in listOf<Any>(0,100000,"100",123.5,-1,100001,JSONObject.NULL)){
+            status.put("cpu_fan_rpm",value).put("gpu_fan_rpm",value)
+            assertEquals(1782,ControlStatus.timer(status)?.seconds)
+        }
+        status.remove("cpu_fan_rpm");status.remove("gpu_fan_rpm")
+        assertEquals(1782,ControlStatus.timer(status)?.seconds)
         status.put("power_timer",JSONObject("""{"action":"lock","remaining_seconds":3}"""));assertNull(ControlStatus.timer(status))
         assertEquals("29:42",ControlStatus.clock(1782));assertEquals("24:00:00",ControlStatus.clock(86400))
     }

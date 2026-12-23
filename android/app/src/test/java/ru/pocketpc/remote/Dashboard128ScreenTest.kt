@@ -116,16 +116,30 @@ class Dashboard128ScreenTest {
             assertEquals("02:12:34:56:78:9C",(field("currentPair").get(a) as Pairing).wakeMac)
         }
     }
-    @Test fun missingFanIsNotZeroAndLegacyServerKeepsItsOldLayout(){
+    @Test fun legacyFanFieldsDoNotRenderOrChangeDashboardCardHeights(){
         dashboard(pair()){a->
             @Suppress("UNCHECKED_CAST") val fields=field("fields").get(a) as Map<String,TextView>
-            val cpu=fields.getValue("cpuFan");val gpu=fields.getValue("gpuFan")
-            status(a);assertFalse(cpu.isShown);assertFalse(gpu.isShown)
-            status(a,JSONObject().put("cpu_fan_rpm",JSONObject.NULL).put("gpu_fan_rpm",0))
-            assertTrue(cpu.isShown);assertEquals("Обороты: —",cpu.text);assertTrue(cpu.contentDescription.toString().contains("нет данных",true))
-            assertTrue(gpu.isShown);assertEquals("0 об/мин",gpu.text)
-            status(a,JSONObject().put("cpu_fan_rpm",1240));assertEquals("1240 об/мин",cpu.text);assertFalse(gpu.isShown)
-            offline(a);assertFalse(cpu.isShown);assertNull(cpu.contentDescription)
+            val root=a.findViewById<View>(android.R.id.content)
+            fun layout(){
+                root.measure(View.MeasureSpec.makeMeasureSpec(786,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(1700,View.MeasureSpec.EXACTLY))
+                root.layout(0,0,root.measuredWidth,root.measuredHeight)
+            }
+            fun heights()=listOf("cpu","gpu","ram","vram").map{(fields.getValue(it).parent as View).measuredHeight}
+            fun noFanViews(){
+                assertFalse(nodes(root).any{it is TextView && it.isShown && ("об/мин" in it.text || "Обороты" in it.text || "Вентилятор" in (it.contentDescription?.toString()?:""))})
+            }
+            val current=JSONObject().put("cpu_percent",17).put("cpu_temp_c",46).put("gpu_percent",32).put("gpu_temp_c",48)
+            status(a,current);layout();val baselineHeights=heights();assertTrue(baselineHeights.all{it>0});noFanViews()
+            for(value in listOf<Any>(0,1240,JSONObject.NULL,"bad")){
+                status(a,JSONObject(current.toString()).put("cpu_fan_rpm",value).put("gpu_fan_rpm",950))
+                layout();assertEquals(baselineHeights,heights());noFanViews()
+                assertEquals("17%",fields.getValue("cpu").text);assertEquals("46 °C",fields.getValue("cpuHint").text)
+                assertEquals("32%",fields.getValue("gpu").text);assertEquals("48 °C",fields.getValue("gpuHint").text)
+            }
+            assertEquals(setOf("cpu","cpuHint","gpu","gpuHint","ram","ramHint","vram","vramHint"),fields.keys)
+            assertEquals(4,(fields.getValue("cpu").parent as ViewGroup).childCount)
+            assertEquals(4,(fields.getValue("gpu").parent as ViewGroup).childCount)
+            offline(a);noFanViews();assertEquals("—",fields.getValue("cpu").text);assertEquals("Нет данных",fields.getValue("cpuHint").text)
         }
     }
 }
