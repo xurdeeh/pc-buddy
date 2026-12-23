@@ -331,7 +331,9 @@ fn error(e: &str) -> &'static str {
         "retry_later" => "Предыдущая версия восстановлена. Попробуй проверить обновления позже.",
         "setup_missing" => "Файл установщика больше не доступен. Проверь обновления ещё раз.",
         "setup_cache_busy" => "Установщик уже подготавливается. Попробуй позже.",
-        "setup_launch_failed" | "setup_closed_early" => "Не удалось открыть установщик. PC Buddy продолжает работать.",
+        "setup_launch_failed" | "setup_closed_early" => {
+            "Не удалось открыть установщик. PC Buddy продолжает работать."
+        }
         "setup_version_mismatch" | "invalid or unavailable release" => {
             "Не удалось подтвердить обновление. Установка не начата."
         }
