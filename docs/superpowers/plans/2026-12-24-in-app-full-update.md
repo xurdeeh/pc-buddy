@@ -1,4 +1,6 @@
 # In-app full update Implementation Plan
+
+> **Superseded in part (2026-12-24):** the owner removed monitoring of all CPU/GPU fan speeds from 1.2.8. The RPM requirements below are historical only; all other requirements remain unchanged.
 > **For agentic workers:** required superpowers:subagent-driven-development or executing-plans; safe test-first work only.
 **Goal:** Allow a user on 1.2.8+ to click Install X and fetch verified complete setup directly.
 **Architecture:** Source keeps signature and strict download authority; the existing Watch worker handles exact UI offer and normal exit. Existing installer remains untouched; no forced install.
