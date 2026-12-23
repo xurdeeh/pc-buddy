@@ -331,7 +331,7 @@ fn error(e: &str) -> &'static str {
         "retry_later" => "Предыдущая версия восстановлена. Попробуй проверить обновления позже.",
         "setup_missing" => "Файл установщика больше не доступен. Проверь обновления ещё раз.",
         "setup_cache_busy" => "Установщик уже подготавливается. Попробуй позже.",
-        "setup_launch_failed" => "Не удалось открыть установщик. PC Buddy продолжает работать.",
+        "setup_launch_failed" | "setup_closed_early" => "Не удалось открыть установщик. PC Buddy продолжает работать.",
         "setup_version_mismatch" | "invalid or unavailable release" => {
             "Не удалось подтвердить обновление. Установка не начата."
         }
@@ -616,6 +616,11 @@ mod tests {
         );
         rx.recv_timeout(Duration::from_secs(3)).unwrap();
         assert!(!watch.finish());
+    }
+
+    #[test]
+    fn early_setup_exit_uses_the_specific_launch_failure_message() {
+        assert_eq!(error("setup_closed_early"), error("setup_launch_failed"));
     }
 
     #[test]
