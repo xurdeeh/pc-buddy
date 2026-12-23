@@ -296,7 +296,11 @@ mod local {
         }
         helper_sample(&b, now)
     }
-    pub(super) fn read(p: Provider, name: &str, now: u64) -> Option<f64> {
+    pub(super) fn read<T>(
+        p: Provider,
+        name: &str,
+        decode: impl FnOnce(&[u8]) -> Option<T>,
+    ) -> Option<T> {
         let h = unsafe { OpenFileMappingW(4, 0, wide(name).as_ptr()) };
         if h.is_null() {
             return None;
@@ -321,22 +325,98 @@ mod local {
             return None;
         }
         drop(lock);
-        parse(p, &data, now)
+        decode(&data)
     }
 }
 
-/// A missing, disabled, stale or unrecognised publisher produces None, never a guess.
-pub(super) fn cpu_package_temp() -> Option<f64> {
+type Readings = (Option<f64>, Option<u32>);
+
+/// The official MAHM v2 entry distinguishes GPU, global and plugin sources.
+/// Accept only a global CPU/motherboard plugin's original CPU fan label and
+/// original RPM units. Never infer RPM from % duty or choose a chassis fan.
+fn msi_fan(b: &[u8], now: u64) -> Option<u32> {
+    let (a, s, e) = msi_section(b)?;
+    if !fresh(u64::from(num(b, 20)?), now) {
+        return None;
+    }
+    let mut measured = None;
+    for x in b.get(a..e)?.chunks_exact(s) {
+        let label = cstr(x.get(..260)?);
+        if num(x, 1316)? != u32::MAX
+            || !matches!(num(x, 1320)?, 0xf1 | 0xf2)
+            || ![
+                b"CPU fan".as_slice(),
+                b"CPU_FAN",
+                b"CPU fan speed",
+                b"CPU fan tachometer",
+            ]
+            .iter()
+            .any(|known| label.eq_ignore_ascii_case(known))
+            || !cstr(x.get(260..520)?).eq_ignore_ascii_case(b"RPM")
+        {
+            continue;
+        }
+        let rpm = f32::from_le_bytes(x.get(1300..1304)?.try_into().ok()?);
+        if measured.is_some() || !rpm.is_finite() || !(0.0..=100_000.0).contains(&rpm) {
+            return None;
+        }
+        measured = Some(rpm.round() as u32);
+    }
+    measured
+}
+
+#[cfg(windows)]
+fn msi_readings(now: u64) -> Readings {
+    use std::{
+        sync::Mutex,
+        time::{Duration, Instant},
+    };
+    type Published = Option<(u64, Readings)>;
+    static CACHE: Mutex<Option<(Instant, Published)>> = Mutex::new(None);
+    let Ok(mut cache) = CACHE.try_lock() else {
+        return (None, None);
+    };
+    let snapshot = match *cache {
+        Some((time, data)) if time.elapsed() < Duration::from_secs(3) => data,
+        _ => {
+            let data = local::read(Provider::Msi, "MAHMSharedMemory", |b| {
+                let timestamp = u64::from(num(b, 20)?);
+                if !fresh(timestamp, now) {
+                    return None;
+                }
+                Some((timestamp, (parse(Provider::Msi, b, now), msi_fan(b, now))))
+            });
+            *cache = Some((Instant::now(), data));
+            data
+        }
+    };
+    snapshot
+        .filter(|(stamp, _)| fresh(*stamp, now))
+        .map(|(_, data)| data)
+        .unwrap_or_default()
+}
+
+/// Missing, disabled, ambiguous or stale publications produce None, not zero.
+pub(super) fn cpu_readings() -> Readings {
     #[cfg(windows)]
     {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
-        local::helper(now)
-            .or_else(|| local::read(Provider::Hw, "Global\\HWiNFO_SENS_SM2", now))
-            .or_else(|| local::read(Provider::Msi, "MAHMSharedMemory", now))
+        let Ok(time) = SystemTime::now().duration_since(UNIX_EPOCH) else {
+            return (None, None);
+        };
+        let now = time.as_secs();
+        let (msi_temp, fan) = msi_readings(now);
+        let temp = local::helper(now)
+            .or_else(|| {
+                local::read(Provider::Hw, "Global\\HWiNFO_SENS_SM2", |b| {
+                    parse(Provider::Hw, b, now)
+                })
+            })
+            .or(msi_temp);
+        (temp, fan)
     }
     #[cfg(not(windows))]
     {
-        None
+        (None, None)
     }
 }
 
@@ -381,6 +461,45 @@ mod tests {
         put(&mut b, 32 + 1320, 0x80);
         b
     }
+    fn fan_entry() -> Vec<u8> {
+        let mut b = msi();
+        b[32..32 + 520].fill(0);
+        txt(&mut b, 32, b"CPU_FAN");
+        txt(&mut b, 292, b"RPM");
+        txt(&mut b, 1332, &1250f32.to_le_bytes());
+        put(&mut b, 1348, u32::MAX);
+        put(&mut b, 1352, 0xf2);
+        b
+    }
+    #[test]
+    fn cpu_fan_needs_one_fresh_identified_global_tachometer() {
+        let mut b = fan_entry();
+        assert_eq!(msi_fan(&b, NOW), Some(1250));
+        assert_eq!(msi_fan(&b, NOW + 31), None);
+        assert_eq!(msi_fan(&b[..b.len() - 1], NOW), None);
+        for bad in [f32::NAN, f32::INFINITY, -1.0, 100_001.] {
+            txt(&mut b, 1332, &bad.to_le_bytes());
+            assert_eq!(msi_fan(&b, NOW), None);
+        }
+        txt(&mut b, 1332, &0f32.to_le_bytes());
+        assert_eq!(msi_fan(&b, NOW), Some(0));
+        put(&mut b, 1348, 0);
+        assert_eq!(msi_fan(&b, NOW), None);
+        put(&mut b, 1348, u32::MAX);
+        put(&mut b, 1352, 0x11);
+        assert_eq!(msi_fan(&b, NOW), None);
+        put(&mut b, 1352, 0xf1);
+        b[292] = b'%';
+        assert_eq!(msi_fan(&b, NOW), None);
+        let mut b = fan_entry();
+        txt(&mut b, 32, b"SYS_FAN");
+        assert_eq!(msi_fan(&b, NOW), None);
+        let mut b = fan_entry();
+        put(&mut b, 12, 2);
+        b.extend_from_within(32..);
+        assert_eq!(msi_fan(&b, NOW), None);
+    }
+
     #[test]
     fn reads_hw_current_intel_dts_only() {
         let mut b = hw();

@@ -205,6 +205,7 @@ struct Gpu {
     name: Option<String>,
     pct: Option<u32>,
     temp: Option<i32>,
+    fan_rpm: Option<u32>,
     used: Option<u64>,
     total: Option<u64>,
     source: Option<&'static str>,
@@ -524,13 +525,15 @@ fn status_with_audio((volume, muted): AudioValue) -> Value {
     let cpu = cpu_percent();
     let ram = physical_memory();
     let g = gpu();
+    let (cpu_temp, cpu_fan) = cpu_sensor::cpu_readings();
     json!({
         "cpu_percent":cpu, "ram_used_bytes":ram.map(|r|r.0), "ram_total_bytes":ram.map(|r|r.1),
         "gpu_name":g.name, "gpu_percent":g.pct, "gpu_temp_c":g.temp,
         "vram_used_bytes":g.used, "vram_total_bytes":g.total,
         "gpu_source":g.source, "gpu_sample_age_ms":g.sampled.map(|t|t.elapsed().as_millis() as u64),
         // ACPI thermal zones do not reliably represent CPU package temperature.
-        "cpu_temp_c":cpu_sensor::cpu_package_temp(), "volume_percent":volume,"muted":muted,
+        "cpu_temp_c":cpu_temp, "cpu_fan_rpm":cpu_fan, "gpu_fan_rpm":g.fan_rpm,
+        "volume_percent":volume,"muted":muted,
     })
 }
 pub fn set_volume_before(percent: u8, until: Instant) -> Result<(), String> {
@@ -672,6 +675,12 @@ mod tests {
         assert!(status["cpu_percent"]
             .as_f64()
             .is_some_and(|v| (0.0..=100.0).contains(&v)));
+        for key in ["cpu_fan_rpm", "gpu_fan_rpm"] {
+            let value = status
+                .get(key)
+                .expect("fan telemetry contract must be additive");
+            assert!(value.is_null() || value.as_u64().is_some_and(|rpm| rpm <= 100_000));
+        }
         assert!(first["ram_total_bytes"].as_u64().is_some_and(|v| v > 0));
         assert!(status["ram_used_bytes"].as_u64() <= status["ram_total_bytes"].as_u64());
         println!("{status}");
