@@ -76,11 +76,21 @@ class RemoteApi internal constructor(private val p:Pairing, private val route:Bo
     fun status()=call("/api/status",null)
     fun volume(value:Int)=call("/api/volume",JSONObject().put("percent", value.coerceIn(0,100)))
     fun mute(value:Boolean)=call("/api/volume",JSONObject().put("muted",value))
-    fun prepare(action:String):String { require(action=="lock" || action=="shutdown")
-        return call("/api/action/prepare",JSONObject().put("action",action)).getString("challenge").also{require(it.matches(Regex("[a-f0-9]{48,128}")))} }
-    fun confirm(action:String,challenge:String):JSONObject { require(action=="lock" || action=="shutdown")
+    fun media(action:String):JSONObject {
+        require(action=="previous" || action=="play_pause" || action=="next")
+        return call("/api/media",JSONObject().put("action",action))
+    }
+    fun cancelTimer()=call("/api/timer/cancel",JSONObject())
+    private fun powerRequest(action:String,delaySeconds:Int?):JSONObject {
+        require(ControlStatus.actionAllowed(action) && ControlStatus.validDelay(action,delaySeconds))
+        return JSONObject().put("action",action).apply { if(delaySeconds!=null)put("delay_seconds",delaySeconds) }
+    }
+    fun prepare(action:String,delaySeconds:Int?=null):String =
+        call("/api/action/prepare",powerRequest(action,delaySeconds)).getString("challenge").also{require(it.matches(Regex("[a-f0-9]{48,128}")))}
+    fun confirm(action:String,challenge:String,delaySeconds:Int?=null):JSONObject {
         require(challenge.matches(Regex("[a-f0-9]{48,128}")))
-        return call("/api/action/confirm",JSONObject().put("action",action).put("challenge",challenge)) }
+        return call("/api/action/confirm",powerRequest(action,delaySeconds).put("challenge",challenge))
+    }
     fun updateInfo():UpdateInfo=UpdateInfo.parse(call("/api/update/android",null))
     // Fetch only this fixed endpoint from the already paired, pinned origin. No arbitrary download URLs.
     fun downloadUpdate(info:UpdateInfo,dest:java.io.File,allowMetered:Boolean=false) {
@@ -112,10 +122,10 @@ class RemoteApi internal constructor(private val p:Pairing, private val route:Bo
                 conn.setFixedLengthStreamingMode(bytes.size); conn.outputStream.use{it.write(bytes)} }
             val code=conn.responseCode
             if(code !in 200..299){
-                val reason=if(code==503)runCatching{conn.errorStream?.use{input->
+                val reason=if(code==503 || code==409)runCatching{conn.errorStream?.use{input->
                     val out=java.io.ByteArrayOutputStream();val buf=ByteArray(512)
                     while(true){val n=input.read(buf);if(n<0)break;if(out.size()+n>2048)return@use null;out.write(buf,0,n)}
-                    JSONObject(out.toString("UTF-8")).optString("error").takeIf{it in setOf("control_busy","action_unconfirmed","network_changed","network_unavailable")}
+                    JSONObject(out.toString("UTF-8")).optString("error").takeIf{it in setOf("control_busy","action_unconfirmed","network_changed","network_unavailable","timer_active","timer_not_active","timer_unavailable","media_unavailable","invalid_or_expired_challenge")}
                 }}.getOrNull() else null
                 throw HttpFailure(code,reason)
             }

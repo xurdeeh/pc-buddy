@@ -75,6 +75,7 @@ class MainActivity:Activity() {
     private lateinit var connButton:Button; private lateinit var retryTop:Button; private lateinit var refresh:Button
     private lateinit var volume:SeekBar; private lateinit var volLabel:TextView; private lateinit var mute:Button
     private lateinit var lock:Button; private lateinit var shutdown:Button
+    private lateinit var controls:DashboardControls; private var sampledAt=0L
     private val fields=HashMap<String,TextView>()
     private var confirmDialog:AlertDialog?=null; private var scanned:String?=null
     override fun onCreate(saved:Bundle?) {
@@ -105,7 +106,7 @@ class MainActivity:Activity() {
         checkPublic(false)
         if(api!=null){offline("Подключаемся к компьютеру…",false);poll()}else{if(::connButton.isInitialized)connButton.isEnabled=true;restorePair()}
     }
-    override fun onPause(){active=false;epoch++;installPermissionDialog?.dismiss();installPermissionDialog=null;finishInstallAttempt(installAttempt);busy=false;dragging=false;pollPending=false;handler.removeCallbacks(poller);confirmDialog?.dismiss();confirmDialog=null;super.onPause()}
+    override fun onPause(){active=false;epoch++;installPermissionDialog?.dismiss();installPermissionDialog=null;finishInstallAttempt(installAttempt);busy=false;dragging=false;pollPending=false;handler.removeCallbacks(poller);confirmDialog?.dismiss();confirmDialog=null;if(::controls.isInitialized)controls.pause();super.onPause()}
     override fun onPostResume(){super.onPostResume();scanned?.let{scanned=null;connect(it)}}
     override fun onDestroy(){observedPrefs?.unregisterOnSharedPreferenceChangeListener(offerListener);worker.shutdownNow();updateWorker.shutdownNow();super.onDestroy()}
     private fun d(n:Int)=(n*resources.displayMetrics.density+0.5f).toInt()
@@ -186,8 +187,10 @@ class MainActivity:Activity() {
         is WrongWakeSubnet->"Это не сохранённая сеть ПК. Подключись к своему домашнему Wi-Fi."
         is WifiUnavailable->"Подключись к домашнему Wi-Fi, не гостевому. Если включён VPN, разреши локальную сеть или исключи из VPN только «"+getString(R.string.app_name)+"»."
         is SSLException->"Не удалось подтвердить сертификат ПК. Проверь время и получи новое приглашение на компьютере."
-        is HttpFailure->when(t.status){401,403->"Пара не авторизована. Подключи ПК заново.";409->"Подтверждение истекло. Начни действие заново.";429->"Слишком много запросов. Подожди немного.";503->when(t.reason){
+        is HttpFailure->when(t.status){401,403->"Пара не авторизована. Подключи ПК заново.";409->when(t.reason){"timer_active"->"На ПК уже запущен таймер. Сначала отмени его.";"timer_not_active"->"Таймер уже не активен.";else->"Подтверждение истекло. Начни действие заново."};429->"Слишком много запросов. Подожди немного.";503->when(t.reason){
             "action_unconfirmed"->"Результат не подтверждён. Проверь состояние ПК перед повтором."
+            "media_unavailable"->"Windows не приняла медиакоманду."
+            "timer_unavailable"->"Не удалось запустить таймер на ПК."
             "control_busy"->"ПК завершает предыдущее действие. Новая команда не запускалась."
             "network_changed"->"Адрес ПК изменился. Открой программу на ПК и отсканируй новое приглашение."
             "network_unavailable"->"Домашняя сеть ПК недоступна. Проверь подключение компьютера."
@@ -248,7 +251,11 @@ class MainActivity:Activity() {
             val glyph=getDrawable(id)?.mutate();glyph?.setTint(if(b===lock)accent else fg);glyph?.setBounds(0,0,d(18),d(18))
             b.setCompoundDrawablesRelative(glyph,null,null,null);b.compoundDrawablePadding=d(6)
         }
-        page.addView(lock);space(page,8);page.addView(shutdown)
+        controls=DashboardControls(this,lock,shutdown,
+            {key->command({it.media(key)},"Медиакоманда отправлена")},
+            {action,delay->prepare(action,delay)},
+            {command({it.cancelTimer()},"Таймер отменён")})
+        page.addView(controls)
         space(page,15);extra=column()
         val more=button("Дополнительно  ▾"){}
         more.setOnClickListener{val open=extra.visibility!=View.VISIBLE;extra.visibility=if(open)View.VISIBLE else View.GONE;more.text=if(open)"Свернуть  ▴" else "Дополнительно  ▾"}
@@ -278,6 +285,13 @@ class MainActivity:Activity() {
         fun tile(label:String,k:String)=column().apply{background=shape(panel,16,line);setPadding(d(14),d(12),d(14),d(13))
             addView(text(label,14,muted,true));space(this,8);val v=text("—",if(k=="cpu"||k=="gpu")32 else 24,fg,true);fields[k]=v;addView(v)
             val detail=text("Нет данных",if(k=="cpu"||k=="gpu")18 else 14,if(k=="cpu"||k=="gpu")accent else muted,true);fields[k+"Hint"]=detail;addView(detail)
+            if(k=="cpu"||k=="gpu"){
+                val fan=text("",12,muted).apply{
+                    visibility=View.GONE;setPadding(0,d(5),0,0)
+                    val glyph=getDrawable(R.drawable.ic_control_fan)?.mutate()
+                    glyph?.setTint(muted);glyph?.setBounds(0,0,d(14),d(14));setCompoundDrawablesRelative(glyph,null,null,null);compoundDrawablePadding=d(4)
+                };fields[k+"Fan"]=fan;addView(fan)
+            }
             if(k=="ram"||k=="vram"){space(this,10);val m=SignalMeter(this@MainActivity);meters[k]=m;addView(m,LinearLayout.LayoutParams(-1,d(4)))}
         }
         weighted(r,tile(a,ka));gap(r,8);weighted(r,tile(b,kb));page.addView(r)
@@ -285,12 +299,20 @@ class MainActivity:Activity() {
     private fun n(j:JSONObject,k:String)= (j.opt(k) as? Number)?.toDouble()?.takeIf{it.isFinite()&&it>=0.0}
     private fun f(v:Double)=String.format(Locale("ru","RU"),"%.1f",v)
     private fun update(j:JSONObject){
-        connected=true;snapshot=j;wakingUntil=0L;nextWake=0L;learnWake(j);title.text=j.optString("pc_name").takeIf{it.isNotBlank()}?:"Домашний ПК"
+        connected=true;snapshot=j;sampledAt=now();wakingUntil=0L;nextWake=0L;learnWake(j);title.text=j.optString("pc_name").takeIf{it.isNotBlank()}?:"Домашний ПК"
         val mood=moodFor(j);face.mood=mood;emotion.text=mood.title;emotion.setTextColor(if(mood==Mood.HOT)warn else fg);dot.setTextColor(Signal.green)
         if(badge.text!="В сети")badge.text="В сети";retryTop.visibility=View.GONE;badge.setTextColor(muted);status.visibility=View.GONE
         fun util(k:String){fields[k]?.text=n(j,k+"_percent")?.let{it.toInt().toString()+"%"}?:"—";fields[k+"Hint"]?.text=n(j,k+"_temp_c")?.let{it.toInt().toString()+" °C"}?:"Нет датчика"}
         fun mem(k:String){val used=n(j,k+"_used_bytes");val total=n(j,k+"_total_bytes");fields[k]?.text=used?.let{f(it/1073741824)}?:"—";fields[k+"Hint"]?.text=total?.let{"из "+f(it/1073741824).removeSuffix(",0")+" ГиБ"}?:"Нет данных";meters[k]?.value=if(used!=null && total!=null && total>0)(used/total).toFloat() else 0f}
         util("cpu");util("gpu");mem("ram");mem("vram")
+        for(k in listOf("cpu","gpu")){
+            val rpm=ControlStatus.fanRpm(j,k)
+            fields[k+"Fan"]?.apply{
+                visibility=if(rpm==null)View.GONE else View.VISIBLE
+                text=rpm?.let{it.toString()+" об/мин"}?:""
+                contentDescription=if(rpm==null)null else "Вентилятор "+(if(k=="cpu")"ЦП" else "ГП")+", "+text
+            }
+        }
         val v=n(j,"volume_percent");if(!dragging){volLabel.text=v?.let{getString(R.string.volume_percent,it.toInt())}?:"—";volume.progress=v?.toInt()?:0}
         val m=j.opt("muted") as? Boolean;mute.text=when(m){true->"Включить звук";false->"Выключить звук";null->"Звук недоступен"}
         if(gpuStale(j)){
@@ -302,6 +324,7 @@ class MainActivity:Activity() {
     private fun enable(){
         val yes=connected&&!busy;volume.visibility=if(connected && snapshot?.opt("volume_percent") is Number)View.VISIBLE else View.GONE;volume.isEnabled=yes && snapshot?.opt("volume_percent") is Number;mute.isEnabled=yes && snapshot?.opt("muted") is Boolean
         shutdown.isEnabled=yes;lock.isEnabled=yes;refresh.isEnabled=!busy;retryTop.isEnabled=!busy
+        controls.render(if(connected && active)snapshot else null,sampledAt,yes && active)
         wakeCard.visibility=if(connected)View.GONE else View.VISIBLE
         val hasMac=currentPair?.wakeMac!=null
         wakeHint.text=when{wakingUntil>now()->"Сигнал отправлен. Ждём, пока загрузятся Windows и программа пульта."
@@ -314,7 +337,7 @@ class MainActivity:Activity() {
     }
     private fun offline(msg:String,error:Boolean=true){
         connected=false;snapshot=null;face.mood=Mood.OFFLINE;emotion.text=if(error)"ПК недоступен" else "Ищем ПК";emotion.setTextColor(muted);dot.setTextColor(muted);meters.values.forEach{it.value=0f};status.visibility=View.VISIBLE;val label=if(wakingUntil>now())"Ожидаем ПК" else if(error)"Нет связи" else "Подключение";if(badge.text!=label)badge.text=label;retryTop.visibility=if(error)View.VISIBLE else View.GONE;badge.setTextColor(if(wakingUntil>now())accent else if(error)warn else muted);status.text=if(wakingUntil>now())"Проверяем, когда ПК ответит по защищённому соединению…" else msg
-        fields.forEach{(k,v)->v.text=if(k.endsWith("Hint"))"Нет данных" else "—"}
+        fields.forEach{(k,v)->if(k.endsWith("Fan")){v.visibility=View.GONE;v.text="";v.contentDescription=null}else v.text=if(k.endsWith("Hint"))"Нет данных" else "—"}
         volLabel.text="—";volume.progress=0;mute.text="Звук недоступен";enable()
     }
     private fun acceptReady(source:AppUpdate.Source,candidate:UpdateInfo?){offers.set(source,candidate);renderUpdate()}
@@ -496,16 +519,40 @@ class MainActivity:Activity() {
             offline(if(t is WifiUnavailable || t is WrongWakeSubnet)report(t) else "Сигнал не отправлен. Проверь домашний Wi-Fi и разрешение локальной сети в VPN.");schedule()
         })
     }
-    private fun prepare(action:String){val a=api?:return;if(!connected||busy)return;busy=true;handler.removeCallbacks(poller);enable()
-        job({a.prepare(action)},{challenge->showConfirm(action,challenge)}, {busy=false;enable();showStatus(report(it));schedule()})
+    private fun prepare(action:String)=prepare(action,null)
+    private fun prepare(action:String,delaySeconds:Int?){
+        val a=api?:return
+        if(!active || !connected || busy || !ControlStatus.actionAllowed(action) || !ControlStatus.validDelay(action,delaySeconds))return
+        if(action in setOf("sleep","restart") && !ControlStatus.supports(snapshot,action))return
+        if(delaySeconds!=null && (!ControlStatus.supports(snapshot,"power_timer") || snapshot?.has("power_timer")!=true || snapshot?.isNull("power_timer")!=true))return
+        busy=true;handler.removeCallbacks(poller);enable()
+        job({a.prepare(action,delaySeconds)},{challenge->showConfirm(action,challenge,delaySeconds)}, {busy=false;enable();showStatus(report(it));schedule()})
     }
-    private fun showConfirm(action:String,challenge:String){
-            val off=action=="shutdown";val label=if(off)"Выключить" else "Заблокировать"
-            val dlg=AlertDialog.Builder(this).setTitle(label+" компьютер?").setMessage(if(off)"Несохранённая работа может быть потеряна. Подтверждение действует 30 секунд." else "Экран Windows будет заблокирован. Подтверждение действует 30 секунд.")
-                .setNegativeButton("Отмена",null).setPositiveButton(label,null).create()
-            confirmDialog=dlg;var confirmed=false
-            dlg.setOnShowListener{dlg.getButton(AlertDialog.BUTTON_POSITIVE).setTextColor(if(off)warn else accent);dlg.getButton(AlertDialog.BUTTON_NEGATIVE).setTextColor(muted);dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener{confirmed=true;dlg.dismiss();busy=false;command({it.confirm(action,challenge)},"Команда отправлена")}}
-            dlg.setOnDismissListener{confirmDialog=null;if(!confirmed){busy=false;enable();schedule()}}
-            dlg.show();handler.postDelayed({if(confirmDialog===dlg)dlg.dismiss()},30000L)
+    private fun showConfirm(action:String,challenge:String)=showConfirm(action,challenge,null)
+    private fun showConfirm(action:String,challenge:String,delaySeconds:Int?){
+        val scheduled=delaySeconds!=null
+        val label=if(scheduled)"Запустить таймер" else if(action=="sleep")"Усыпить" else ControlStatus.name(action)
+        val titleText=if(scheduled)"Запустить таймер питания?" else label+" компьютер?"
+        val detail=if(delaySeconds!=null)ControlStatus.scheduled(action)+" через "+(delaySeconds/60)+" мин. Таймер продолжит работу, если закрыть приложение на телефоне."
+            else when(action){
+                "sleep"->"Компьютер перейдёт в спящий режим."
+                "restart"->"Windows перезагрузится. Сохрани открытые документы."
+                "shutdown"->"Windows завершит работу. Сохрани открытые документы."
+                else->"Экран Windows будет заблокирован."
+            }
+        val dlg=AlertDialog.Builder(this).setTitle(titleText).setMessage(detail+" Подтверждение истечёт через 30 секунд.")
+            .setNegativeButton("Отмена",null).setPositiveButton(label,null).create()
+        confirmDialog=dlg;var confirmed=false
+        dlg.setOnShowListener{
+            val ok=dlg.getButton(AlertDialog.BUTTON_POSITIVE);ok.setTextColor(if(action=="shutdown"||action=="restart")warn else accent)
+            dlg.getButton(AlertDialog.BUTTON_NEGATIVE).setTextColor(muted)
+            ok.setOnClickListener {
+                if(confirmed || !active || !connected || confirmDialog!==dlg)return@setOnClickListener
+                confirmed=true;ok.isEnabled=false;dlg.dismiss();busy=false
+                command({it.confirm(action,challenge,delaySeconds)},if(scheduled)"Таймер запущен" else "Команда отправлена")
+            }
+        }
+        dlg.setOnDismissListener{if(confirmDialog===dlg)confirmDialog=null;if(!confirmed){busy=false;enable();schedule()}}
+        dlg.show();handler.postDelayed({if(confirmDialog===dlg)dlg.dismiss()},30000L)
     }
 }

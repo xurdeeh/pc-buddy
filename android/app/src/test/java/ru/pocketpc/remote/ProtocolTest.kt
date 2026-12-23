@@ -89,7 +89,57 @@ class ProtocolTest {
         api.confirm("lock",challenge);assertEquals(2,calls.size);assertEquals("/api/action/confirm",calls[1].url.path)
         api.volume(73);val posted=JSONObject(calls.last().posted.toString("UTF-8"));assertEquals(73,posted.getInt("percent"));assertEquals(1,posted.length())
     }
-    @Test fun optionalReadOnlyLiveBackend(){
+
+    @Test fun v127FixedActionsAndMinuteBoundChallenges() {
+        val calls=mutableListOf<Fake>()
+        val remote=RemoteApi(Pairing.parse(code(good))){u->Fake(u,200,JSONObject().put("ok",true).put("challenge","c".repeat(48)).toString()).also{calls+=it}}
+        for(action in listOf("sleep","restart","shutdown")){
+            val ch=remote.prepare(action)
+            assertFalse(JSONObject(calls.last().posted.toString("UTF-8")).has("delay_seconds"))
+            remote.confirm(action,ch)
+            for(seconds in listOf(60,1800,86400)){
+                val ticket=remote.prepare(action,seconds)
+                val prep=JSONObject(calls.last().posted.toString("UTF-8"))
+                assertEquals(action,prep.getString("action"));assertEquals(seconds,prep.getInt("delay_seconds"))
+                remote.confirm(action,ticket,seconds)
+                val conf=JSONObject(calls.last().posted.toString("UTF-8"))
+                assertEquals(ticket,conf.getString("challenge"));assertEquals(seconds,conf.getInt("delay_seconds"))
+            }
+        }
+        val count=calls.size
+        for(invalid in listOf(-60,0,1,61,86460,Int.MAX_VALUE))assertThrows(IllegalArgumentException::class.java){remote.prepare("sleep",invalid)}
+        assertThrows(IllegalArgumentException::class.java){remote.prepare("lock",60)}
+        assertThrows(IllegalArgumentException::class.java){remote.media("unsupported")}
+        assertEquals(count,calls.size)
+        for(action in listOf("previous","play_pause","next")){
+            remote.media(action);val req=calls.last();assertEquals("/api/media",req.url.path)
+            assertEquals(action,JSONObject(req.posted.toString("UTF-8")).getString("action"))
+        }
+        remote.cancelTimer();assertEquals("/api/timer/cancel",calls.last().url.path)
+        assertEquals(0,JSONObject(calls.last().posted.toString("UTF-8")).length())
+    }
+    @Test fun v127TimerConflictsHaveScopedReasonsAndNeverRetry(){
+        for(reason in listOf("timer_active","timer_not_active","untrusted")){
+            var calls=0
+            val remote=RemoteApi(Pairing.parse(code(good))){u->calls++;Fake(u,409,JSONObject().put("error",reason).toString())}
+            val err=assertThrows(HttpFailure::class.java){remote.cancelTimer()}
+            assertEquals(1,calls);assertEquals(409,err.status);assertEquals(reason.takeUnless{it=="untrusted"},err.reason)
+        }
+    }
+    @Test fun v127CapabilitiesAndTelemetryAreTypedAndOptional() {
+        assertFalse(ControlStatus.supports(JSONObject(),"media"))
+        assertFalse(ControlStatus.supports(JSONObject("""{"capabilities":{"media":"true"}}"""),"media"))
+        assertTrue(ControlStatus.supports(JSONObject("""{"capabilities":{"media":true}}"""),"media"))
+        val status=JSONObject("""{"cpu_fan_rpm":0,"gpu_fan_rpm":1550,"power_timer":{"action":"shutdown","remaining_seconds":1782}}""")
+        assertEquals(0,ControlStatus.fanRpm(status,"cpu"));assertEquals(1550,ControlStatus.fanRpm(status,"gpu"))
+        assertEquals(1782,ControlStatus.timer(status)?.seconds)
+        status.put("cpu_fan_rpm",100000);assertEquals(100000,ControlStatus.fanRpm(status,"cpu"))
+        for(value in listOf<Any>("100",123.5,-1,100001,JSONObject.NULL)){status.put("cpu_fan_rpm",value);assertNull(ControlStatus.fanRpm(status,"cpu"))}
+        status.put("gpu_sample_age_ms",11000);assertNull(ControlStatus.fanRpm(status,"gpu"))
+        status.put("power_timer",JSONObject("""{"action":"lock","remaining_seconds":3}"""));assertNull(ControlStatus.timer(status))
+        assertEquals("29:42",ControlStatus.clock(1782));assertEquals("24:00:00",ControlStatus.clock(86400))
+    }
+    @Test fun optionalLoopbackDryRunBackend(){
         val exe=System.getenv("POCKET_DRYRUN_EXE");assumeTrue(!exe.isNullOrBlank())
         val proc=ProcessBuilder(exe!!,"--integration-dry-run").start()
         try {
@@ -116,6 +166,21 @@ class ProtocolTest {
                     assertTrue("Authenticated MAC does not match local invite",Wake.macOrNull(j.getString("wake_mac"))==p.wakeMac)
                     assertTrue("Authenticated subnet does not match local invite",j.getString("wake_broadcast")==p.wakeBroadcast)
                 }
+            }
+            // Exercise the new contract strictly in the launched loopback-only dry-run fixture.
+            // Never send controls to a real paired computer, even if an old fixture reports capabilities.
+            val require127=System.getenv("POCKET_DRYRUN_REQUIRE_127")=="1"
+            if(require127){
+                assertTrue("Use the loopback-only dry run",loop);assertEquals("PC Buddy QA",j.getString("pc_name"))
+                assertEquals("1.2.7",j.getString("server_version"))
+                for(cap in listOf("media","sleep","restart","power_timer"))assertTrue(cap,ControlStatus.supports(j,cap))
+            }
+            if(loop && j.optString("pc_name")=="PC Buddy QA" && ControlStatus.supports(j,"power_timer")){
+                for(key in listOf("previous","play_pause","next"))assertTrue(api.media(key).getBoolean("ok"))
+                val ticket=api.prepare("sleep",60)
+                assertTrue(api.confirm("sleep",ticket,60).getBoolean("ok"))
+                val t=ControlStatus.timer(api.status());assertEquals("sleep",t?.action);assertTrue(t?.seconds in 1..60)
+                assertTrue(api.cancelTimer().getBoolean("ok"));assertTrue(api.status().isNull("power_timer"))
             }
             val wrong=Pairing.parse(code(p.origin,sha="a".repeat(64),token=p.token))
             val invalid=RemoteApi(wrong,open)
