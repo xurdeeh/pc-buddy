@@ -1,6 +1,6 @@
 # PC Buddy
 
-> Исходники 1.2.7. Готовая публичная версия находится в [Releases](https://github.com/xurdeeh/pc-buddy/releases/latest); локальный тестовый кандидат не является опубликованным релизом.
+> Исходники 1.2.8. Готовая публичная версия находится в [Releases](https://github.com/xurdeeh/pc-buddy/releases/latest); локальный тестовый кандидат не является опубликованным релизом.
 
 **Пульт для Windows-ПК в домашней сети.** Открой приложение на телефоне, чтобы посмотреть нагрузку компьютера, убавить звук или выключить ПК, не вставая с дивана. Пиксельный персонаж моргает и меняет выражение по реальным показаниям: отдыхает, когда нагрузка мала, и показывает «Горячо!», если температура высокая.
 
@@ -83,7 +83,7 @@ if ($LASTEXITCODE) { throw 'Не удалось собрать установщ�
 New-Item -ItemType Directory -Force dist | Out-Null
 $sensor = (Resolve-Path .\sensor-helper\dist\PC-Buddy-Sensor-Setup.exe).Path
 $sensorHash = (Get-FileHash -LiteralPath $sensor -Algorithm SHA256).Hash
-powershell -NoProfile -File .\installer\Build-Installer.ps1 -ProductName 'PC Buddy' -Version '1.2.7' -PublicRelease -SensorSetup $sensor -SensorSha256 $sensorHash -ServerExe .\server\target-public\release\pocket-pc-remote.exe -UpdaterExe .\server\target-public\release\PocketPCRemoteUpdate.exe -LicensesDir .\server\licenses
+powershell -NoProfile -File .\installer\Build-Installer.ps1 -ProductName 'PC Buddy' -Version '1.2.8' -PublicRelease -SensorSetup $sensor -SensorSha256 $sensorHash -ServerExe .\server\target-public\release\pocket-pc-remote.exe -UpdaterExe .\server\target-public\release\PocketPCRemoteUpdate.exe -LicensesDir .\server\licenses
 ```
 
 Этот пример собирает локальный кандидат с выключенным публичным каналом. Для официального Windows-комплекта перед упаковкой явно используйте `Build-Public.ps1 -Mode Official` и проверенный публичный ключ. Команда Cargo создаёт `pocket-pc-remote.exe` и `PocketPCRemoteUpdate.exe` в `server/target-public/release/`. Готовый установщик появится в `dist/`. Версия при упаковке должна совпадать с `server/Cargo.toml`.
@@ -113,7 +113,7 @@ $env:POCKET_DRYRUN_LOOPBACK = '1'
 $buildTools = Join-Path $env:ANDROID_HOME 'build-tools\35.0.0'
 $ks = Read-Host 'Путь к существующему хранилищу подписи APK'
 $alias = Read-Host 'Псевдоним существующего ключа'
-$apk = 'dist\PC-Buddy-Android-1.2.7.apk'
+$apk = 'dist\PC-Buddy-Android-1.2.8.apk'
 New-Item -ItemType Directory -Force dist | Out-Null
 & "$buildTools\apksigner.bat" sign --ks "$ks" --ks-key-alias "$alias" --v4-signing-enabled false --out "$apk" 'android\app\build\outputs\apk\release\app-release-unsigned.apk'
 if ($LASTEXITCODE) { throw 'APK не был подписан' }
