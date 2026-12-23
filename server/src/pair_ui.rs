@@ -862,7 +862,11 @@ unsafe fn render_updates(hwnd: HWND, s: &State) {
     let (busy, caption) = {
         let w = s.updates.borrow();
         (
-            w.busy() || matches!(w.status, Status::Checking | Status::Installing),
+            w.busy()
+                || matches!(
+                    w.status,
+                    Status::Checking | Status::Installing | Status::SetupStarted
+                ),
             w.status.caption(),
         )
     };
@@ -1110,10 +1114,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     Some(Click::Run(Action::Install(offer))) => {
                         // This dialog is reached only from a real click on the visible offer.
                         // A timer never calls it. Watch also rejects a changed offer after return.
-                        let prompt = format!(
-                            "Установить PC Buddy {}?\n\nПрограмма закроется и запустится снова.",
-                            offer.version
-                        );
+                        let prompt = offer.confirmation();
                         let yes = MessageBoxW(
                             hwnd,
                             wide(&prompt).as_ptr(),
@@ -1224,8 +1225,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             0
         }
         UPDATE_DONE => {
-            s.updates.borrow_mut().finish();
-            render_updates(hwnd, s);
+            let setup_started = s.updates.borrow_mut().finish();
+            if setup_started && !s.smoke {
+                // Same graceful WM_DESTROY path as the tray Exit action, not WM_CLOSE (hide).
+                tray_choice(hwnd, s, pair_tray::EXIT);
+            } else {
+                render_updates(hwnd, s);
+            }
             0
         }
         WM_TIMER if wp == ANIM => {
