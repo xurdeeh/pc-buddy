@@ -1,6 +1,6 @@
 # PC Buddy
 
-> Исходники 1.2.6. Готовая публичная версия находится в [Releases](https://github.com/xurdeeh/pc-buddy/releases/latest); локальный тестовый кандидат не является опубликованным релизом.
+> Исходники 1.2.7. Готовая публичная версия находится в [Releases](https://github.com/xurdeeh/pc-buddy/releases/latest); локальный тестовый кандидат не является опубликованным релизом.
 
 **Пульт для Windows-ПК в домашней сети.** Открой приложение на телефоне, чтобы посмотреть нагрузку компьютера, убавить звук или выключить ПК, не вставая с дивана. Пиксельный персонаж моргает и меняет выражение по реальным показаниям: отдыхает, когда нагрузка мала, и показывает «Горячо!», если температура высокая.
 
@@ -29,6 +29,10 @@
 | --- | --- |
 | Панель состояния | Показывает загрузку CPU, оперативную память и доступные температуры. Для поддерживаемых видеокарт NVIDIA также доступны загрузка GPU и видеопамять. Прочерк означает «нет данных», а не ноль. |
 | Громкость | Меняет громкость основного выхода Windows или отключает звук. |
+| Музыка | Предыдущий трек, воспроизведение/пауза и следующий трек в приложениях, поддерживающих мультимедийные клавиши Windows. |
+| Сон / перезагрузка | Требуют отдельного подтверждения и используют обычные команды питания Windows. |
+| Таймер питания | Сон, выключение или перезагрузка через 1–1440 минут. Работает на ПК при закрытом приложении телефона; можно отменить с телефона или в окне ПК. При выходе из PC Buddy таймер отменяется. |
+| Вентиляторы | Отображаются доступные достоверные обороты в об/мин; если датчик не предоставляет измерение, значение не подставляется. |
 | Заблокировать / выключить | Требует отдельного подтверждения; выключение не принуждает приложения закрыть несохранённые документы. |
 | Включить ПК | Отправляет Wake-on-LAN по домашней сети. Это попытка пробуждения; компьютер считается доступным только после ответа. |
 
@@ -79,7 +83,7 @@ if ($LASTEXITCODE) { throw 'Не удалось собрать установщ�
 New-Item -ItemType Directory -Force dist | Out-Null
 $sensor = (Resolve-Path .\sensor-helper\dist\PC-Buddy-Sensor-Setup.exe).Path
 $sensorHash = (Get-FileHash -LiteralPath $sensor -Algorithm SHA256).Hash
-powershell -NoProfile -File .\installer\Build-Installer.ps1 -ProductName 'PC Buddy' -Version '1.2.6' -PublicRelease -SensorSetup $sensor -SensorSha256 $sensorHash -ServerExe .\server\target-public\release\pocket-pc-remote.exe -UpdaterExe .\server\target-public\release\PocketPCRemoteUpdate.exe -LicensesDir .\server\licenses
+powershell -NoProfile -File .\installer\Build-Installer.ps1 -ProductName 'PC Buddy' -Version '1.2.7' -PublicRelease -SensorSetup $sensor -SensorSha256 $sensorHash -ServerExe .\server\target-public\release\pocket-pc-remote.exe -UpdaterExe .\server\target-public\release\PocketPCRemoteUpdate.exe -LicensesDir .\server\licenses
 ```
 
 Этот пример собирает локальный кандидат с выключенным публичным каналом. Для официального Windows-комплекта перед упаковкой явно используйте `Build-Public.ps1 -Mode Official` и проверенный публичный ключ. Команда Cargo создаёт `pocket-pc-remote.exe` и `PocketPCRemoteUpdate.exe` в `server/target-public/release/`. Готовый установщик появится в `dist/`. Версия при упаковке должна совпадать с `server/Cargo.toml`.
