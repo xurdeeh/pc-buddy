@@ -26,7 +26,7 @@ fn read(name: &str) -> Option<PathBuf> {
             &mut bytes,
         )
     };
-    if result != 0 || bytes < 4 || bytes % 2 != 0 || bytes as usize > buffer.len() * 2 {
+    if result != 0 || bytes < 4 || !bytes.is_multiple_of(2) || bytes as usize > buffer.len() * 2 {
         return None;
     }
     buffer.truncate(bytes as usize / 2);
