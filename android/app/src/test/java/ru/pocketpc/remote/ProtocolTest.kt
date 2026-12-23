@@ -175,6 +175,12 @@ class ProtocolTest {
             if(expectedVersion!=null){
                 assertTrue("Use the loopback-only dry run",loop);assertEquals("PC Buddy QA",j.getString("pc_name"))
                 assertEquals(expectedVersion,j.getString("server_version"))
+                if(expectedVersion=="1.2.8") {
+                    assertFalse("CPU fan must be absent",j.has("cpu_fan_rpm"))
+                    assertFalse("GPU fan must be absent",j.has("gpu_fan_rpm"))
+                    assertTrue("CPU temperature key remains",j.has("cpu_temp_c"))
+                    assertTrue("GPU temperature key remains",j.has("gpu_temp_c"))
+                }
                 for(cap in listOf("media","sleep","restart","power_timer"))assertTrue(cap,ControlStatus.supports(j,cap))
             }
             if(loop && j.optString("pc_name")=="PC Buddy QA" && ControlStatus.supports(j,"power_timer")){
