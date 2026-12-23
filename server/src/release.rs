@@ -511,7 +511,9 @@ pub fn pin_update_path(dir: &Path, files: &[&str]) -> Result<Vec<File>> {
     dirs.reverse();
     let mut pin = |p: &Path, mask: u32, directory: bool| -> Result<()> {
         let f = OpenOptions::new()
-            .access_mode(0x00020080)
+            // Request data/list access too: attribute-only opens do not participate in
+            // Windows read/write/delete sharing and cannot pin a path for a child.
+            .access_mode(0x00020081)
             .share_mode(if directory { 3 } else { 1 })
             .custom_flags(0x02200000)
             .open(p)
@@ -723,3 +725,10 @@ mod transient_markers {
         assert!(!marker_status(&marker, &"a".repeat(64), 100).unwrap());
     }
 }
+
+#[allow(
+    dead_code,
+    reason = "The shared release module is also built for the standalone main-only helper."
+)]
+#[path = "full_setup.rs"]
+mod full_setup;
