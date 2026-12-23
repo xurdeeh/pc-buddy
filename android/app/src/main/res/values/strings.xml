@@ -8,4 +8,11 @@
     <string name="scan_pc_code">Наведи камеру на QR-код на экране ПК</string>
     <string name="timer_due">%1$s через</string>
     <string name="timer_summary">%1$s через %2$d мин</string>
+    <string name="music_playing">Воспроизводится</string>
+    <string name="music_paused">Пауза</string>
+    <string name="music_stopped">Остановлено</string>
+    <string name="music_unknown">Состояние неизвестно</string>
+    <string name="music_pause_action">Приостановить</string>
+    <string name="music_play_action">Воспроизвести</string>
+    <string name="music_toggle_action">Воспроизведение или пауза</string>
 </resources>

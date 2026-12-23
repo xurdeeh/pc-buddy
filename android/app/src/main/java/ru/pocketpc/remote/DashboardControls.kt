@@ -29,6 +29,8 @@ internal class DashboardControls(
     private val mediaTap:(String)->Unit, private val powerTap:(String,Int?)->Unit,
     private val cancelTap:()->Unit
 ):LinearLayout(a) {
+    private val trackCard=NowPlayingCard(a)
+    private var centerState:String?=null
     private val mediaRow=row()
     private val mediaButtons=mutableListOf<ImageButton>()
     private val powerHeading=col()
@@ -93,7 +95,7 @@ internal class DashboardControls(
             }
             mediaButtons+=b;mediaRow.addView(b,LayoutParams(0,d(48),1f))
         }
-        addView(mediaRow)
+        addView(trackCard,LayoutParams(-1,-2));addView(mediaRow)
         spacer(powerHeading,10);powerHeading.addView(View(a).apply{setBackgroundColor(Signal.border)},LayoutParams(-1,d(1)))
         spacer(powerHeading,12);powerHeading.addView(label("Питание",17,Signal.fg,true));addView(powerHeading)
         spacer(this,8)
@@ -106,7 +108,18 @@ internal class DashboardControls(
         gap(countdownBox,10);val words=col().apply{addView(caption);addView(remaining)};addWeighted(countdownBox,words)
         gap(countdownBox,6);countdownBox.addView(cancel);timerGroup.addView(countdownBox);addView(timerGroup)
     }
-    fun render(status:JSONObject?,sampledAt:Long,enabled:Boolean) {
+    fun showCover(bitmap:android.graphics.Bitmap?){trackCard.cover(bitmap)}
+    fun render(status:JSONObject?,sampledAt:Long,enabled:Boolean,track:NowPlaying?=NowPlaying.from(status)) {
+        trackCard.bind(track)
+        if(centerState!=track?.state){
+            centerState=track?.state
+            val (icon,desc)=when(centerState){
+                "playing"->R.drawable.ic_music_pause to R.string.music_pause_action
+                "paused","stopped"->R.drawable.ic_music_play to R.string.music_play_action
+                else->R.drawable.ic_control_play_pause to R.string.music_toggle_action
+            }
+            mediaButtons[1].setImageResource(icon);mediaButtons[1].contentDescription=a.getString(desc)
+        }
         latest=status;usable=enabled
         val media=ControlStatus.supports(status,"media");val canSleep=ControlStatus.supports(status,"sleep");val canRestart=ControlStatus.supports(status,"restart")
         show(mediaRow,media);show(powerHeading,canSleep||canRestart||media);show(sleep,canSleep);show(firstGap,canSleep);show(restart,canRestart);show(secondGap,canRestart)

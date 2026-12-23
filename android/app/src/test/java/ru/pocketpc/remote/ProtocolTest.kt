@@ -180,6 +180,12 @@ class ProtocolTest {
                     assertFalse("GPU fan must be absent",j.has("gpu_fan_rpm"))
                     assertTrue("CPU temperature key remains",j.has("cpu_temp_c"))
                     assertTrue("GPU temperature key remains",j.has("gpu_temp_c"))
+                    val track=NowPlaying.from(j)?:error("Missing dry-run media session")
+                    assertEquals("Night Drive",track.title);assertEquals("Neon Waves",track.artist);assertEquals("playing",track.state)
+                    val digest=requireNotNull(track.artworkId)
+                    assertTrue("Digest-verified fixture artwork",api.artwork(digest)?.isNotEmpty()==true)
+                    val unauth=RemoteApi(Pairing.parse(code(p.origin,sha=p.pin,token=if(p.token=="0".repeat(64))"1".repeat(64) else "0".repeat(64))),open)
+                    assertEquals(401,assertThrows(HttpFailure::class.java){unauth.artwork(digest)}.status)
                 }
                 for(cap in listOf("media","sleep","restart","power_timer"))assertTrue(cap,ControlStatus.supports(j,cap))
             }

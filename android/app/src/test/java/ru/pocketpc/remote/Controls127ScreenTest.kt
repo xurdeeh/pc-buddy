@@ -66,6 +66,18 @@ class Controls127ScreenTest {
             }
             invoke(a,"update",JSONObject::class.java to j);export("127-dashboard.png")
             assertTrue(find(root,"Следующий трек").measuredHeight>=96)
+            val art=CoverFixture.mountains();val bytes=CoverFixture.png(art);art.recycle()
+            val fake=CoverFixture.api{CoverFixture.json(bytes)}
+            field(a,"api").set(a,fake)
+            val track=JSONObject().put("title","Night Drive").put("artist","Neon Waves").put("state","playing").put("artwork_id",CoverFixture.hash(bytes))
+            j.put("now_playing",track);invoke(a,"update",JSONObject::class.java to j)
+            val card=nodes(root).filterIsInstance<NowPlayingCard>().single()
+            await{nodes(card).filterIsInstance<android.widget.ImageView>().any{(it.drawable as? android.graphics.drawable.BitmapDrawable)?.bitmap?.width==128}}
+            export("128-music-playing.png")
+            assertTrue(find(root,"Приостановить").measuredHeight>=96)
+            track.put("state","paused");invoke(a,"update",JSONObject::class.java to j);export("128-music-paused.png")
+            assertTrue(find(root,"Воспроизвести").isEnabled)
+            j.remove("now_playing");field(a,"api").set(a,null)
             j.put("power_timer",JSONObject.NULL);invoke(a,"update",JSONObject::class.java to j)
             find(root,"Таймер").performClick();val dlg=ShadowDialog.getLatestDialog();assertTrue(dlg.isShowing)
             export("127-timer.png",dlg);dlg.dismiss()

@@ -77,6 +77,7 @@ class MainActivity:Activity() {
     private lateinit var connButton:Button; private lateinit var retryTop:Button; private lateinit var refresh:Button
     private lateinit var volume:SeekBar; private lateinit var volLabel:TextView; private lateinit var mute:Button
     private lateinit var lock:Button; private lateinit var shutdown:Button
+    private val covers=ArtworkLoader { bitmap->if(::controls.isInitialized)controls.showCover(bitmap) }
     private lateinit var controls:DashboardControls; private var sampledAt=0L
     private val fields=HashMap<String,TextView>()
     private var confirmDialog:AlertDialog?=null; private var scanned:String?=null
@@ -108,9 +109,9 @@ class MainActivity:Activity() {
         checkPublic(false)
         if(api!=null){offline("Подключаемся к компьютеру…",false);poll()}else{if(::connButton.isInitialized)connButton.isEnabled=true;restorePair()}
     }
-    override fun onPause(){active=false;epoch++;installPermissionDialog?.dismiss();installPermissionDialog=null;finishInstallAttempt(installAttempt);busy=false;dragging=false;pollPending=false;handler.removeCallbacks(poller);confirmDialog?.dismiss();confirmDialog=null;if(::controls.isInitialized)controls.pause();super.onPause()}
+    override fun onPause(){active=false;covers.clear();epoch++;installPermissionDialog?.dismiss();installPermissionDialog=null;finishInstallAttempt(installAttempt);busy=false;dragging=false;pollPending=false;handler.removeCallbacks(poller);confirmDialog?.dismiss();confirmDialog=null;if(::controls.isInitialized)controls.pause();super.onPause()}
     override fun onPostResume(){super.onPostResume();scanned?.let{scanned=null;connect(it)}}
-    override fun onDestroy(){observedPrefs?.unregisterOnSharedPreferenceChangeListener(offerListener);worker.shutdownNow();updateWorker.shutdownNow();super.onDestroy()}
+    override fun onDestroy(){covers.close();observedPrefs?.unregisterOnSharedPreferenceChangeListener(offerListener);worker.shutdownNow();updateWorker.shutdownNow();super.onDestroy()}
     private fun d(n:Int)=(n*resources.displayMetrics.density+0.5f).toInt()
     private fun shape(color:Int,r:Int=16,stroke:Int=0)=GradientDrawable().apply{setColor(color);cornerRadius=d(r).toFloat();if(stroke!=0)setStroke(d(1),stroke)}
     private fun text(s:String,size:Int,c:Int=fg,bold:Boolean=false)=TextView(this).apply{
@@ -274,7 +275,7 @@ class MainActivity:Activity() {
     }
     private fun forgetPair(){
         if(forgetting)return
-        forgetting=true;busy=true;enable();epoch++;pairGeneration++;pollPending=false;handler.removeCallbacks(poller)
+        forgetting=true;busy=true;enable();covers.clear();epoch++;pairGeneration++;pollPending=false;handler.removeCallbacks(poller)
         vaultIO.execute{val result=runCatching{vault.clear()};runOnUiThread{
             if(isDestroyed)return@runOnUiThread
             forgetting=false;busy=false
@@ -311,7 +312,10 @@ class MainActivity:Activity() {
     private fun enable(){
         val yes=connected&&!busy;volume.visibility=if(connected && snapshot?.opt("volume_percent") is Number)View.VISIBLE else View.GONE;volume.isEnabled=yes && snapshot?.opt("volume_percent") is Number;mute.isEnabled=yes && snapshot?.opt("muted") is Boolean
         shutdown.isEnabled=yes;lock.isEnabled=yes;refresh.isEnabled=!busy;retryTop.isEnabled=!busy
-        controls.render(if(connected && active)snapshot else null,sampledAt,yes && active)
+        val visibleStatus=if(connected && active && !forgetting)snapshot else null
+        val media=NowPlaying.from(visibleStatus)
+        controls.render(visibleStatus,sampledAt,yes && active,media)
+        covers.select(api,media?.artworkId,epoch,pairGeneration)
         wakeCard.visibility=if(connected)View.GONE else View.VISIBLE
         val hasMac=currentPair?.wakeMac!=null
         wakeHint.text=when{wakingUntil>now()->"Сигнал отправлен. Ждём, пока загрузятся Windows и программа пульта."

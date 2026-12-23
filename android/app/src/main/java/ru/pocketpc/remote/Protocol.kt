@@ -74,6 +74,14 @@ class RemoteApi internal constructor(private val p:Pairing, private val route:Bo
     internal constructor(p:Pairing,open:(URL)->HttpsURLConnection):this(p,BoundRoute{url,_->open(url)})
     private val ssl=SSLContext.getInstance("TLS").apply{init(null,arrayOf<TrustManager>(PinTrust(p)),null)}
     fun status()=call("/api/status",null)
+    internal fun artwork(expected:String):ByteArray? {
+        require(NowPlaying.digestPattern.matches(expected))
+        val response=call("/api/media/artwork",null)
+        val current=response.opt("artwork_id") as? String
+        // Status and art are separate requests; the player may have changed tracks in between.
+        if(current!=null && current!=expected && NowPlaying.digestPattern.matches(current))throw HttpFailure(409)
+        return ArtworkData.verified(response,expected)
+    }
     fun volume(value:Int)=call("/api/volume",JSONObject().put("percent", value.coerceIn(0,100)))
     fun mute(value:Boolean)=call("/api/volume",JSONObject().put("muted",value))
     fun media(action:String):JSONObject {
