@@ -502,19 +502,16 @@ unsafe fn update_accessible(hwnd: HWND, v: &Reading) {
     let network = state.as_ref().map_or("Домашняя сеть недоступна", |s| {
         s.invite.borrow().spoken_network()
     });
-    let fan = |v: Option<u32>| v.map_or_else(String::new, |n| format!(", вентилятор {n} об/мин"));
     let timer = state
         .as_ref()
         .and_then(|s| s.timer.get())
         .map_or_else(String::new, |t| format!(" {}.", t.label()));
     let text = format!(
-        "{network}. {}. ЦП {}, {}{}. ГП {}{}. ОЗУ {}. Видеопамять {}.{timer} {hint}",
+        "{network}. {}. ЦП {}, {}. ГП {}. ОЗУ {}. Видеопамять {}.{timer} {hint}",
         v.text(),
         percent(v.cpu),
         temp(v.ct),
-        fan(v.cpu_fan),
         g,
-        fan(v.gpu_fan),
         memory(v.ram),
         memory(v.vram)
     );
@@ -1468,8 +1465,15 @@ unsafe fn gui_smoke(hwnd: HWND, s: &State) -> Result<(), String> {
     }
     let summary = GetDlgItem(hwnd, SUMMARY as i32);
     let spoken = accessible_summary(summary)?;
-    if !spoken.contains("29:42") || !spoken.contains("1200 об/мин") {
-        return Err("Таймер или обороты не доступны через MSAA".into());
+    if !spoken.contains("29:42")
+        || spoken.contains("об/мин")
+        || !spoken.contains("46 °C")
+        || !spoken.contains("48 °C")
+    {
+        return Err(
+            "Таймер, доступность температуры или исключение оборотов через MSAA не проверены"
+                .into(),
+        );
     }
     set_panel_timer(hwnd, s, None);
     if IsWindowVisible(cancel) != 0 || GetNextDlgTabItem(hwnd, check, 0) == cancel {

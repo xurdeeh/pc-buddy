@@ -11,14 +11,12 @@ const DEMO_URI: &str = "POCKET-REMOTE-DEMO-ONLY:THIS-IS-NOT-A-PAIRING-CODE-AND-C
 #[path = "signal_art.rs"]
 mod art;
 const ANIM: usize = 2;
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Reading {
     cpu: Option<f64>,
     gpu: Option<f64>,
     ct: Option<f64>,
     gt: Option<f64>,
-    cpu_fan: Option<u32>,
-    gpu_fan: Option<u32>,
     ram: Option<(u64, u64)>,
     vram: Option<(u64, u64)>,
     gpu_stale: bool,
@@ -27,8 +25,6 @@ impl Reading {
     fn parse(v: &serde_json::Value) -> Self {
         let pct = |k: &str| v[k].as_f64().filter(|n| (0.0..=100.0).contains(n));
         let temp = |k: &str| v[k].as_f64().filter(|n| (-40.0..=150.).contains(n));
-        // Only use explicit tachometer readings; a stopped fan (0 RPM) is valid.
-        let rpm = |k: &str| v[k].as_u64().filter(|n| *n <= 100_000).map(|n| n as u32);
         let mem = |a: &str, b: &str| {
             v[a].as_u64()
                 .zip(v[b].as_u64())
@@ -43,8 +39,6 @@ impl Reading {
             gpu: pct("gpu_percent").filter(|_| !gpu_stale),
             ct: temp("cpu_temp_c"),
             gt: temp("gpu_temp_c").filter(|_| !gpu_stale),
-            cpu_fan: rpm("cpu_fan_rpm"),
-            gpu_fan: rpm("gpu_fan_rpm").filter(|_| !gpu_stale),
             ram: mem("ram_used_bytes", "ram_total_bytes"),
             vram: mem("vram_used_bytes", "vram_total_bytes").filter(|_| !gpu_stale),
         }
@@ -56,8 +50,6 @@ impl Reading {
             gpu: Some(32.),
             ct: Some(46.),
             gt: Some(48.),
-            cpu_fan: Some(1200),
-            gpu_fan: Some(950),
             ram: Some((11489037517, 34359738368)),
             vram: Some((4294967296, 12884901888)),
         }
@@ -229,7 +221,7 @@ impl Live {
     }
 }
 fn lower_y(h: i32, d: u32) -> i32 {
-    (h * 53 / 100).clamp(px(d, 285), px(d, 325))
+    (h * 50 / 100).clamp(px(d, 282), px(d, 295))
 }
 fn face_box(d: u32) -> RECT {
     let k = |v| px(d, v);
@@ -561,20 +553,6 @@ unsafe fn panel(
             if i < 2 { 600 } else { 450 },
             if i < 2 { tempcol } else { MUTED },
         );
-        let fan = match i {
-            0 => v.cpu_fan,
-            1 => v.gpu_fan,
-            _ => None,
-        };
-        if let Some(rpm) = fan {
-            draw(
-                rect(base, top + k(93), end, y - k(21)),
-                &format!("✣  {rpm} об/мин"),
-                14,
-                450,
-                MUTED,
-            );
-        }
         let ratio = if i < 2 {
             per.map(|p| p / 100.)
         } else {
@@ -793,27 +771,29 @@ unsafe fn paint_timer(dc: HDC, w: i32, h: i32, d: u32, timer: UiTimer, include_b
 mod signal_tests {
     use super::*;
     #[test]
-    fn fan_rpm_accepts_real_zero_only_when_valid_and_fresh() {
-        let v = Reading::parse(&serde_json::json!({"cpu_fan_rpm":0,"gpu_fan_rpm":950}));
-        assert_eq!((v.cpu_fan, v.gpu_fan), (Some(0), Some(950)));
-        for bad in [
-            serde_json::json!(-1),
-            serde_json::json!(100_001),
-            serde_json::json!("950"),
-            serde_json::json!(12.5),
-            serde_json::Value::Null,
-        ] {
-            let v = Reading::parse(&serde_json::json!({"cpu_fan_rpm":bad, "gpu_fan_rpm":bad}));
-            assert_eq!((v.cpu_fan, v.gpu_fan), (None, None));
-        }
-        let v = Reading::parse(
-            &serde_json::json!({"gpu_fan_rpm":950, "cpu_fan_rpm":1200, "gpu_sample_age_ms":GPU_STALE_MS}),
-        );
-        assert_eq!((v.cpu_fan, v.gpu_fan), (Some(1200), None));
-        let v = Reading::parse(&serde_json::json!({}));
-        assert_eq!((v.cpu_fan, v.gpu_fan), (None, None));
+    fn ignores_legacy_fan_fields_and_preserves_metrics() {
+        let values = serde_json::json!({"cpu_percent":17,"gpu_percent":32,"cpu_temp_c":46,"gpu_temp_c":48,"ram_used_bytes":4,"ram_total_bytes":8,"vram_used_bytes":2,"vram_total_bytes":12});
+        let mut old = values.clone();
+        old["cpu_fan_rpm"] = serde_json::json!(1200);
+        old["gpu_fan_rpm"] = serde_json::json!(950);
+        let a = Reading::parse(&values);
+        let b = Reading::parse(&old);
+        assert_eq!(a, b);
+        assert_eq!((b.cpu, b.gpu), (Some(17.), Some(32.)));
+        assert_eq!((b.ct, b.gt), (Some(46.), Some(48.)));
+        assert_eq!((b.ram, b.vram), (Some((4, 8)), Some((2, 12))));
     }
-
+    #[test]
+    fn metrics_progress_bar_follows_temperature_without_unused_row() {
+        for (w, h, native) in [(960, 590, 96), (710, 488, 96), (1000, 510, 192), (1340, 680, 144)] {
+            let d = layout_dpi(native, w, h);
+            let y = lower_y(h, d);
+            let temperature_bottom = (px(d, 165) + px(d, 94)).min(y - px(d, 23));
+            let progress_top = y - px(d, 20);
+            let gap = progress_top - temperature_bottom;
+            assert!(gap >= 0 && gap <= px(d, 17));
+        }
+    }
     #[test]
     fn timer_text_includes_action_and_seconds_without_rounding() {
         for (action, secs, label) in [

@@ -205,7 +205,6 @@ struct Gpu {
     name: Option<String>,
     pct: Option<u32>,
     temp: Option<i32>,
-    fan_rpm: Option<u32>,
     used: Option<u64>,
     total: Option<u64>,
     source: Option<&'static str>,
@@ -521,18 +520,27 @@ pub fn system_status() -> Value {
 pub fn dashboard_status() -> Value {
     status_with_audio((None, None))
 }
-fn status_with_audio((volume, muted): AudioValue) -> Value {
+fn status_with_audio(audio: AudioValue) -> Value {
     let cpu = cpu_percent();
     let ram = physical_memory();
     let g = gpu();
-    let (cpu_temp, cpu_fan) = cpu_sensor::cpu_readings();
+    let cpu_temp = cpu_sensor::cpu_temperature();
+    status_from_readings(cpu, ram, g, cpu_temp, audio)
+}
+fn status_from_readings(
+    cpu: Option<f64>,
+    ram: Option<(u64, u64)>,
+    g: Gpu,
+    cpu_temp: Option<f64>,
+    (volume, muted): AudioValue,
+) -> Value {
     json!({
         "cpu_percent":cpu, "ram_used_bytes":ram.map(|r|r.0), "ram_total_bytes":ram.map(|r|r.1),
         "gpu_name":g.name, "gpu_percent":g.pct, "gpu_temp_c":g.temp,
         "vram_used_bytes":g.used, "vram_total_bytes":g.total,
         "gpu_source":g.source, "gpu_sample_age_ms":g.sampled.map(|t|t.elapsed().as_millis() as u64),
         // ACPI thermal zones do not reliably represent CPU package temperature.
-        "cpu_temp_c":cpu_temp, "cpu_fan_rpm":cpu_fan, "gpu_fan_rpm":g.fan_rpm,
+        "cpu_temp_c":cpu_temp,
         "volume_percent":volume,"muted":muted,
     })
 }
@@ -658,6 +666,31 @@ mod tests {
         assert_eq!(c.request(now), ((None, None), Some(1)));
     }
     #[test]
+    fn synthetic_status_preserves_metrics_without_fan_fields() {
+        let status = status_from_readings(
+            Some(10.0),
+            Some((4, 8)),
+            Gpu {
+                name: Some("GPU fixture".into()),
+                pct: Some(31),
+                temp: Some(57),
+                used: Some(2),
+                total: Some(12),
+                source: Some("nvml"),
+                sampled: None,
+            },
+            Some(46.5),
+            (Some(70), Some(false)),
+        );
+        assert_eq!(
+            status,
+            json!({"cpu_percent": 10.0, "ram_used_bytes": 4, "ram_total_bytes":8,
+            "gpu_name":"GPU fixture", "gpu_percent":31, "gpu_temp_c":57, "vram_used_bytes":2,
+            "vram_total_bytes":12, "gpu_source":"nvml", "gpu_sample_age_ms":null, "cpu_temp_c":46.5,
+            "volume_percent":70, "muted":false})
+        );
+    }
+    #[test]
     fn read_only_status() {
         let first = system_status();
         std::thread::sleep(Duration::from_millis(240));
@@ -676,10 +709,7 @@ mod tests {
             .as_f64()
             .is_some_and(|v| (0.0..=100.0).contains(&v)));
         for key in ["cpu_fan_rpm", "gpu_fan_rpm"] {
-            let value = status
-                .get(key)
-                .expect("fan telemetry contract must be additive");
-            assert!(value.is_null() || value.as_u64().is_some_and(|rpm| rpm <= 100_000));
+            assert!(status.get(key).is_none());
         }
         assert!(first["ram_total_bytes"].as_u64().is_some_and(|v| v > 0));
         assert!(status["ram_used_bytes"].as_u64() <= status["ram_total_bytes"].as_u64());

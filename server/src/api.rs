@@ -197,7 +197,7 @@ impl Api {
         let mut v = if self.mode == Mode::DryRun {
             json!({"cpu_percent":12.5,"ram_used_bytes":536870912u64,"ram_total_bytes":2147483648u64,
                 "gpu_name":null,"gpu_percent":null,"gpu_temp_c":null,"vram_used_bytes":null,"vram_total_bytes":null,
-                "gpu_source":null,"gpu_sample_age_ms":null,"cpu_temp_c":null,"cpu_fan_rpm":null,"gpu_fan_rpm":null,"volume_percent":null,"muted":null})
+                "gpu_source":null,"gpu_sample_age_ms":null,"cpu_temp_c":null,"volume_percent":null,"muted":null})
         } else {
             crate::pc::system_status()
         };
@@ -798,8 +798,8 @@ mod controls127_status_tests {
             json!({"media":true,"sleep":true,"restart":true,"power_timer":true})
         );
         assert_eq!(s.get("power_timer"), Some(&Value::Null));
-        assert_eq!(s.get("cpu_fan_rpm"), Some(&Value::Null));
-        assert_eq!(s.get("gpu_fan_rpm"), Some(&Value::Null));
+        assert!(s.get("cpu_fan_rpm").is_none());
+        assert!(s.get("gpu_fan_rpm").is_none());
         assert!(power_name("sleep") && power_name("restart"));
         assert!(!power_name("hibernate"));
     }

@@ -97,12 +97,9 @@ macro_rules! sym {
         }
     };
 }
-#[path = "gpu_tach.rs"]
-mod tach;
 
 struct Session {
     _lib: Library,
-    tach: Option<tach::Reader>,
     shutdown: Init,
     dev: Device,
     name: Option<String>,
@@ -133,7 +130,6 @@ impl Session {
         // Session Drop balances nvmlInit_v2 even if obtaining the handle fails.
         let mut result = Self {
             _lib: lib,
-            tach: None,
             shutdown,
             dev: std::ptr::null_mut(),
             name: None,
@@ -157,13 +153,11 @@ impl Session {
                 }
             }
         }
-        result.tach = tach::Reader::open(&result._lib, result.dev);
         Some(result)
     }
     fn read(&self) -> Option<Gpu> {
         let mut g = Gpu {
             name: self.name.clone(),
-            fan_rpm: self.tach.as_ref().and_then(tach::Reader::read),
             ..Gpu::default()
         };
         if let Some(read) = self.util {
@@ -192,7 +186,7 @@ impl Session {
                 }
             }
         }
-        if g.pct.is_none() && g.temp.is_none() && g.used.is_none() && g.fan_rpm.is_none() {
+        if g.pct.is_none() && g.temp.is_none() && g.used.is_none() {
             return None;
         }
         g.source = Some("nvml");
@@ -240,12 +234,12 @@ impl Slow {
 }
 // Private IPC format: one opcode (1 = read) and one fixed-size response; there
 // are no commands, paths, credentials, addresses, dynamic allocation lengths or network.
-const FRAME: usize = 284;
+const FRAME: usize = 280;
 const DEADLINE: Duration = Duration::from_millis(1150);
 const SAMPLE: u8 = 1;
 fn encode(sample: Option<&Gpu>) -> [u8; FRAME] {
     let mut b = [0u8; FRAME];
-    b[..4].copy_from_slice(b"NV12");
+    b[..4].copy_from_slice(b"NV13");
     let Some(g) = sample else { return b };
     b[4] = 1;
     b[5] = g.pct.and_then(|v| u8::try_from(v).ok()).unwrap_or(255);
@@ -260,11 +254,10 @@ fn encode(sample: Option<&Gpu>) -> [u8; FRAME] {
     b[8..16].copy_from_slice(&g.used.unwrap_or(u64::MAX).to_le_bytes());
     b[16..24].copy_from_slice(&g.total.unwrap_or(u64::MAX).to_le_bytes());
     b[24..24 + name.len()].copy_from_slice(name);
-    b[280..284].copy_from_slice(&g.fan_rpm.unwrap_or(u32::MAX).to_le_bytes());
     b
 }
 fn decode(b: &[u8; FRAME]) -> Option<Gpu> {
-    if &b[..4] != b"NV12" || b[4] != 1 {
+    if &b[..4] != b"NV13" || b[4] != 1 {
         return None;
     }
     let n = std::str::from_utf8(&b[24..24 + b[7] as usize]).ok()?;
@@ -273,9 +266,7 @@ fn decode(b: &[u8; FRAME]) -> Option<Gpu> {
     }
     let used = u64::from_le_bytes(b[8..16].try_into().ok()?);
     let total = u64::from_le_bytes(b[16..24].try_into().ok()?);
-    let rpm = u32::from_le_bytes(b[280..284].try_into().ok()?);
-    if rpm != u32::MAX && rpm > 100_000
-        || b[5] > 100 && b[5] != 255
+    if b[5] > 100 && b[5] != 255
         || b[6] > 160 && b[6] != 255
         || ((used == u64::MAX) != (total == u64::MAX))
         || total != u64::MAX && (total == 0 || used > total)
@@ -286,7 +277,6 @@ fn decode(b: &[u8; FRAME]) -> Option<Gpu> {
         name: (!n.is_empty()).then(|| n.to_owned()),
         pct: (b[5] != 255).then_some(b[5] as u32),
         temp: (b[6] != 255).then_some(b[6] as i32),
-        fan_rpm: (rpm != u32::MAX).then_some(rpm),
         used: (used != u64::MAX).then_some(used),
         total: (total != u64::MAX).then_some(total),
         source: Some("nvml"),
@@ -584,14 +574,10 @@ mod tests {
         assert_eq!(calls, 2);
     }
     #[test]
-    fn tachometer_ipc_is_versioned_and_bounded() {
+    fn gpu_ipc_drops_tachometer_payload() {
         let frame = encode(Some(&Gpu::default()));
-        assert_eq!(&frame[..4], b"NV12");
-        assert_eq!(frame.len(), 284);
-        assert_eq!(
-            u32::from_le_bytes(frame[280..284].try_into().unwrap()),
-            u32::MAX
-        );
+        assert_eq!(&frame[..4], b"NV13");
+        assert_eq!(frame.len(), 280);
     }
     #[test]
     fn framed_ipc_rejects_bad_values() {
@@ -609,15 +595,10 @@ mod tests {
         assert_eq!(back.used, g.used);
         assert_eq!(back.temp, g.temp);
         assert_eq!(back.name, g.name);
-        assert_eq!(back.fan_rpm, None);
-        for rpm in [0u32, 1275, 100_000] {
-            frame[280..284].copy_from_slice(&rpm.to_le_bytes());
-            assert_eq!(decode(&frame).unwrap().fan_rpm, Some(rpm));
-        }
-        frame[280..284].copy_from_slice(&100_001u32.to_le_bytes());
-        assert!(decode(&frame).is_none());
+        assert_eq!(back.total, g.total);
+        assert_eq!(back.pct, g.pct);
         frame = encode(Some(&g));
-        frame[..4].copy_from_slice(b"NV11");
+        frame[..4].copy_from_slice(b"NV12");
         assert!(decode(&frame).is_none());
         frame = encode(Some(&g));
         frame[5] = 101;
