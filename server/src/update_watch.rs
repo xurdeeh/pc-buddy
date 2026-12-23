@@ -226,6 +226,29 @@ fn dispatch(
     Ok(status)
 }
 
+// Merely checking requires only a moment-in-time safe path. Never deny a
+// user's manual installer a rename/write while waiting for remote metadata.
+// A confirmed Install takes fresh pins and retains them only for a main swap.
+fn main_policy<T>(
+    action: &Action,
+    pins: Option<T>,
+    metadata: impl FnOnce() -> Result<()>,
+) -> (Result<()>, Option<T>) {
+    let Some(pins) = pins else {
+        return (Err("full_installer_required".into()), None);
+    };
+    if matches!(action, Action::Check) {
+        drop(pins);
+        return (metadata(), None);
+    }
+    let policy = metadata();
+    if policy.is_ok() {
+        (policy, Some(pins))
+    } else {
+        (policy, None)
+    }
+}
+
 fn inspect(action: Action) -> Result<Status> {
     let dir = installed_dir()?;
     let source = release::Source::from_install(&dir)?;
@@ -242,11 +265,13 @@ fn inspect(action: Action) -> Result<Status> {
         } else {
             release::pin_update_path(&dir, &["PocketPCRemote.exe", "PocketPCRemoteUpdate.exe"]).ok()
         };
-        let main = if pins.is_some() && release::helper_accepts_offer(&helper) {
-            source.check_inventory_metadata(&m, &helper)
-        } else {
-            Err("full_installer_required".into())
-        };
+        let (main, pins) = main_policy(&action, pins, || {
+            if release::helper_accepts_offer(&helper) {
+                source.check_inventory_metadata(&m, &helper)
+            } else {
+                Err("full_installer_required".into())
+            }
+        });
         let status = resolve_offer(
             &m.version,
             &m.windows,
@@ -407,6 +432,45 @@ mod tests {
             size: 1024,
             kind: Kind::Main,
         }
+    }
+
+    #[test]
+    fn metadata_checks_release_main_path_pins_before_network_io_but_install_keeps_them() {
+        use std::cell::Cell;
+        struct Pin<'a>(&'a Cell<bool>);
+        impl Drop for Pin<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+        let held = Cell::new(true);
+        let (policy, retained) = main_policy(&Action::Check, Some(Pin(&held)), || {
+            assert!(
+                !held.get(),
+                "network fetch must not block a separate manual installer"
+            );
+            Ok(())
+        });
+        assert!(policy.is_ok() && retained.is_none());
+
+        held.set(true);
+        let install = Action::Install(offer("identity"));
+        let (policy, retained) = main_policy(&install, Some(Pin(&held)), || {
+            assert!(held.get(), "click must re-pin before trusting the helper");
+            Ok(())
+        });
+        assert!(policy.is_ok() && retained.is_some() && held.get());
+        drop(retained);
+        assert!(!held.get());
+
+        held.set(true);
+        let (policy, retained) = main_policy(&install, Some(Pin(&held)), || {
+            Err("full_installer_required".into())
+        });
+        assert!(policy.is_err() && retained.is_none() && !held.get());
+        let (policy, retained) = main_policy::<Pin>(&install, None, || panic!("unsafe main path"));
+        assert_eq!(policy, Err("full_installer_required".into()));
+        assert!(retained.is_none());
     }
 
     #[test]
