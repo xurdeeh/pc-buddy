@@ -1,7 +1,7 @@
 # In-app full update Implementation Plan
 > **For agentic workers:** required superpowers:subagent-driven-development or executing-plans; safe test-first work only.
-**Goal:** Allow a user on 1.2.8+ to click Install X and fetch verified complete setup directly. 
-**Architecture:** Source keeps signature and strict download authority; the existing Watch worker handles exact UI offer and normal exit. Existing installer remains untouched; no forced install. 
+**Goal:** Allow a user on 1.2.8+ to click Install X and fetch verified complete setup directly.
+**Architecture:** Source keeps signature and strict download authority; the existing Watch worker handles exact UI offer and normal exit. Existing installer remains untouched; no forced install.
 **Tech Stack:** Rust 1.100.1, WinHTTP, native Windows APIs, existing signed feed.
 **Spec:** docs/superpowers/specs/2026-12-24-in-app-full-update.md
 ## Global constraints
