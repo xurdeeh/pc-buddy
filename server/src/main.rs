@@ -4,6 +4,7 @@ mod diagnostics;
 mod identity;
 mod instance;
 mod lan;
+mod now_playing;
 mod pair_ui;
 mod pc;
 mod release;

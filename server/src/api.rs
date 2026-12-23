@@ -63,6 +63,7 @@ pub struct Api {
     wake: Option<crate::lan::Wake>,
     peers: Mutex<HashMap<IpAddr, Peer>>,
     status: Mutex<Option<(Instant, Value)>>,
+    media: crate::now_playing::Cache,
     sampling: Mutex<()>,
     verifying: Arc<tokio::sync::Semaphore>,
     home: Option<(crate::lan::Lan, i64, i64)>,
@@ -91,6 +92,7 @@ impl Api {
             wake,
             home,
             verifying: Arc::new(tokio::sync::Semaphore::new(1)),
+            media: Default::default(),
             sampling: Mutex::new(()),
             active: true.into(),
             token: token.to_owned(),
@@ -106,6 +108,7 @@ impl Api {
         )
     }
     pub fn retire(&self) {
+        self.media.retire();
         self.active
             .store(false, std::sync::atomic::Ordering::Release);
         self.timer.cancel();
@@ -169,10 +172,23 @@ impl Api {
             }
         }
     }
+    fn music(&self, refresh: bool) -> Option<Arc<crate::now_playing::Track>> {
+        if !self.live() {
+            return None;
+        }
+        match self.mode {
+            Mode::Real => self.media.get(refresh),
+            Mode::DryRun => Some(crate::now_playing::fixture()),
+            Mode::ReadOnlyMetrics => None,
+        }
+    }
     fn metrics(&self) -> Value {
         let mut v = self.sample_metrics();
         if v["ok"] == true {
             let yes = self.mode != Mode::ReadOnlyMetrics;
+            if yes {
+                v["now_playing"] = self.music(true).map_or(Value::Null, |t| t.status());
+            }
             v["capabilities"] = json!({"media":yes,"sleep":yes,"restart":yes,"power_timer":yes});
             v["power_timer"] = json!(self.timer.view());
         }
@@ -496,6 +512,12 @@ async fn dispatch(api: Arc<Api>, ip: IpAddr, r: Request<Incoming>, deadline: Ins
                     .header("x-content-type-options","nosniff").header("connection","close")
                     .body(Full::new(Bytes::from(b))).map_err(|_|"invalid_response".into())
             })).await.unwrap_or_else(|_|error(503,"release_unavailable"));
+        }
+        if path == "/api/media/artwork" {
+            return api
+                .music(false)
+                .and_then(|t| t.artwork())
+                .map_or_else(|| error(404, "no_artwork"), |v| response(200, v));
         }
         if path != "/api/status" {
             return error(404, "not_found");
@@ -863,5 +885,31 @@ mod controls127_confirm_tests {
         assert!(json_object::<Empty>(b"{}").is_some());
         assert!(json_object::<Empty>(b"[]").is_none());
         assert!(json_object::<Empty>(br#"{"all":true}"#).is_none());
+    }
+}
+
+#[cfg(test)]
+mod music_protocol {
+    #[test]
+    fn retired_and_readonly_apis_do_not_read_music() {
+        let api = super::Api::new("synthetic", super::Mode::DryRun);
+        api.retire();
+        assert!(api.music(true).is_none());
+        let api = super::Api::new("synthetic", super::Mode::ReadOnlyMetrics);
+        assert!(api.music(true).is_none());
+        assert!(api.music(false).is_none());
+    }
+    #[test]
+    fn dry_loopback_music_has_bounded_metadata_not_the_cover_bytes() {
+        let v = super::Api::new("synthetic", super::Mode::DryRun).metrics();
+        assert_eq!(v["now_playing"]["title"], "Night Drive");
+        assert_eq!(v["now_playing"]["artist"], "Neon Waves");
+        assert_eq!(v["now_playing"]["state"], "playing");
+        assert_eq!(
+            v["now_playing"]["artwork_id"].as_str().map(str::len),
+            Some(64)
+        );
+        assert!(v["now_playing"].get("artwork_base64").is_none());
+        assert_eq!(v["capabilities"]["media"], true);
     }
 }

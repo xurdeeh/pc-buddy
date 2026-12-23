@@ -106,6 +106,10 @@ pub fn run() -> Result<String, String> {
   let (s,v)=req("/api/status",None).await?;check(s==200&&v["pc_name"]=="PC Buddy QA"&&v["ram_total_bytes"].as_u64().unwrap_or(0)>0&&v["ram_used_bytes"].as_u64().unwrap_or(0)>0&&v["apps"].as_array().is_some_and(|x|x.is_empty()),"fixture status")?;
   tokio::time::sleep(Duration::from_millis(2200)).await;let (s,v)=req("/api/status",None).await?;check(s==200&&v["cpu_percent"].as_f64().is_some_and(|p|(0.0..=100.0).contains(&p)),"cached fixture utilization")?;
   check(req("/api/unknown",None).await?.0==404,"unknown route")?;
+  check(send(addr,&id.cert,host,"","/api/media/artwork",None).await?.0==401,"private artwork")?;
+  let (s,art)=req("/api/media/artwork",None).await?;
+  check(s==200 && art["artwork_id"]==v["now_playing"]["artwork_id"] && art["artwork_base64"].is_string() && v["now_playing"].get("artwork_base64").is_none(),"artwork matches metadata")?;
+  check(req("/api/media/artwork?url=x",None).await?.0==404,"fixed artwork route")?;
   check(req("/api/volume",Some(json!({"percent":101}))).await?.0==400,"volume range")?;
   check(req("/api/volume",Some(json!({"percent":23,"muted":true}))).await?.0==400,"ambiguous volume")?;
   check(req("/api/volume",Some(json!({"percent":23}))).await?.0==200,"dry volume")?;
@@ -137,6 +141,7 @@ pub fn run() -> Result<String, String> {
   let _=stop.send(());task.await.map_err(|_|"test worker")??;
   let sock=TcpListener::bind((host,0)).map_err(|_|"test bind")?;let read_addr=sock.local_addr().map_err(|_|"test address")?;
   let (stop,rx)=tokio::sync::oneshot::channel();let task=tokio::spawn(server::serve(sock,server::Origin::TestLoop,server::tls(&id)?,api::Api::new(&id.token,api::Mode::ReadOnlyMetrics),rx));
+  check(send(read_addr,&id.cert,host,&id.token,"/api/media/artwork",None).await?.0==403,"metrics mode has no artwork")?;
   for (p,body) in [("/api/media",json!({"action":"next"})),("/api/action/prepare",json!({"action":"sleep"})),("/api/action/confirm",json!({"action":"restart","challenge":"x"})),("/api/timer/cancel",json!({}))]{
       check(send(read_addr,&id.cert,host,&id.token,p,Some(body)).await?.0==403,"read-only cannot control")?;
   }

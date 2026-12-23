@@ -14,3 +14,5 @@
 *.cer binary
 android/app/gradle.lockfile text eol=lf
 android/gradlew.bat text eol=crlf
+# The Windows third-party inventory is distributed with its original CRLF endings.
+server/licenses/DEPENDENCIES.txt whitespace=trailing-space,space-before-tab,cr-at-eol
