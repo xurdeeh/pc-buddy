@@ -13,7 +13,7 @@
 <a href="docs/screenshots/windows.png"><img src="docs/screenshots/windows.png" width="510" alt="PC Buddy в Windows: панель состояния и таймер питания"></a>
 <a href="docs/screenshots/android.png"><img src="docs/screenshots/android.png" width="170" alt="PC Buddy на Android: показатели ПК, музыка и управление питанием"></a>
 
-Слева — окно Windows, справа — экран Android. Нажми на миниатюру, чтобы открыть изображение целиком. [Окно настройки таймера](docs/screenshots/android-timer.png). Показания демонстрационные; QR скрыт и доступ к реальному ПК не предоставляется.
+Слева — окно Windows, справа — экран Android. Нажми на миниатюру, чтобы открыть изображение целиком. [Окно настройки таймера](docs/screenshots/android-timer.png) · [Быстрые команды на телефоне](docs/screenshots/android-quick-commands.png) · [Настройка команд в Windows](docs/screenshots/windows-quick-commands.png). Показания демонстрационные; QR скрыт и доступ к реальному ПК не предоставляется.
 
 ## Установка и первое подключение
 
