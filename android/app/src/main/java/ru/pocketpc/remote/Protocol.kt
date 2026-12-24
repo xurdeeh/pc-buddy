@@ -88,6 +88,22 @@ class RemoteApi internal constructor(private val p:Pairing, private val route:Bo
         require(action=="previous" || action=="play_pause" || action=="next")
         return call("/api/media",JSONObject().put("action",action))
     }
+    fun displayOff()=quickPost("/api/display/off",JSONObject())
+    fun launchApp(id:String):JSONObject {
+        require(QuickApps.validId(id))
+        return quickPost("/api/launch",JSONObject().put("id",id))
+    }
+    private fun quickPost(path:String,body:JSONObject):JSONObject {
+        // A 2xx response without a typed positive acknowledgement does not prove execution.
+        val result=try{call(path,body)}catch(e:org.json.JSONException){
+            throw HttpFailure(503,"action_unconfirmed")
+        }catch(e:HttpFailure){
+            if(e.status in 200..299)throw HttpFailure(503,"action_unconfirmed")
+            throw e
+        }
+        if(result.opt("ok")!=true)throw HttpFailure(503,"action_unconfirmed")
+        return result
+    }
     fun cancelTimer()=call("/api/timer/cancel",JSONObject())
     private fun powerRequest(action:String,delaySeconds:Int?):JSONObject {
         require(ControlStatus.actionAllowed(action) && ControlStatus.validDelay(action,delaySeconds))
@@ -130,10 +146,10 @@ class RemoteApi internal constructor(private val p:Pairing, private val route:Bo
                 conn.setFixedLengthStreamingMode(bytes.size); conn.outputStream.use{it.write(bytes)} }
             val code=conn.responseCode
             if(code !in 200..299){
-                val reason=if(code==503 || code==409)runCatching{conn.errorStream?.use{input->
+                val reason=if(code==503 || code==409 || code==404)runCatching{conn.errorStream?.use{input->
                     val out=java.io.ByteArrayOutputStream();val buf=ByteArray(512)
                     while(true){val n=input.read(buf);if(n<0)break;if(out.size()+n>2048)return@use null;out.write(buf,0,n)}
-                    JSONObject(out.toString("UTF-8")).optString("error").takeIf{it in setOf("control_busy","action_unconfirmed","network_changed","network_unavailable","timer_active","timer_not_active","timer_unavailable","media_unavailable","invalid_or_expired_challenge")}
+                    JSONObject(out.toString("UTF-8")).optString("error").takeIf{it in setOf("unknown_app","app_changed","control_busy","action_unconfirmed","network_changed","network_unavailable","timer_active","timer_not_active","timer_unavailable","media_unavailable","invalid_or_expired_challenge")}
                 }}.getOrNull() else null
                 throw HttpFailure(code,reason)
             }

@@ -141,6 +141,39 @@ class ProtocolTest {
         status.put("power_timer",JSONObject("""{"action":"lock","remaining_seconds":3}"""));assertNull(ControlStatus.timer(status))
         assertEquals("29:42",ControlStatus.clock(1782));assertEquals("24:00:00",ControlStatus.clock(86400))
     }
+    @Test fun v129BoundedTypedStatusAndUnicodeNames() {
+        val id="a".repeat(32);fun entry(key:String=id,name:Any="Игровая библиотека",icon:Any="game")=JSONObject().put("id",key).put("name",name).put("icon",icon)
+        fun status(list:List<Any>,cap:Any=true)=JSONObject().put("capabilities",JSONObject().put("quick_launch",cap)).put("apps",org.json.JSONArray(list))
+        val unicode="🎮".repeat(40)
+        val valid=entry(name=unicode).put("url","https://example.invalid/ignored")
+        assertTrue(QuickApps.from(status(listOf(valid),"true")).isEmpty())
+        assertEquals(listOf(QuickApp(id,unicode,"game")),QuickApps.from(status(listOf(valid,entry()))))
+        for(bad in listOf(entry("A".repeat(32)),entry("../browser"),entry(name=unicode+"a"),entry(name=" \t"),entry(name="App\nFake"),entry(name="App\u202Etxt"),entry(name="A\uD800"),entry(name=42),entry(icon="file://bad"),entry(icon=3),JSONObject.NULL)){
+            assertTrue("malformed entry",QuickApps.from(status(listOf(bad))).isEmpty())
+        }
+        val many=(1..30).map{entry(it.toString(16).padStart(32,'0'))}
+        assertEquals(12,QuickApps.from(status(many)).size)
+        assertFalse(QuickApps.fresh(100,99));assertTrue(QuickApps.fresh(100,12099));assertFalse(QuickApps.fresh(100,12100))
+    }
+    @Test fun v129OnlyTwoPinnedRoutesAndNoRetriesForUnconfirmedQuickAction() {
+        val calls=mutableListOf<Fake>();val id="f".repeat(32)
+        var code=200;var response="""{"ok":true}"""
+        val api=RemoteApi(Pairing.parse(code(good))){url->Fake(url,code,response).also{calls+=it}}
+        api.displayOff();api.launchApp(id)
+        assertEquals(listOf("/api/display/off","/api/launch"),calls.map{it.url.path})
+        assertEquals("{}",calls[0].posted.toString("UTF-8"))
+        assertEquals(setOf("id"),JSONObject(calls[1].posted.toString("UTF-8")).keys().asSequence().toSet())
+        assertEquals(id,JSONObject(calls[1].posted.toString("UTF-8")).getString("id"))
+        for(c in calls){assertEquals("POST",c.requestMethod);assertFalse(c.instanceFollowRedirects);assertEquals("Bearer "+"b".repeat(64),c.getRequestProperty("Authorization"))}
+        for(bad in listOf("https://example.invalid/app","..","A".repeat(32),"a".repeat(33)))assertThrows(IllegalArgumentException::class.java){api.launchApp(bad)}
+        assertEquals(2,calls.size)
+        response="""{"ok":"true"}""";assertThrows(HttpFailure::class.java){api.displayOff()};assertEquals(3,calls.size)
+        for(bad in listOf("""{"ok":false}""","{}","not JSON")){
+            response=bad;assertEquals("action_unconfirmed",assertThrows(HttpFailure::class.java){api.displayOff()}.reason)
+        }
+        code=503;response="""{"error":"action_unconfirmed"}"""
+        assertEquals("action_unconfirmed",assertThrows(HttpFailure::class.java){api.launchApp(id)}.reason);assertEquals(7,calls.size)
+    }
     @Test fun optionalLoopbackDryRunBackend(){
         val exe=System.getenv("POCKET_DRYRUN_EXE");assumeTrue(!exe.isNullOrBlank())
         val proc=ProcessBuilder(exe!!,"--integration-dry-run").start()
@@ -175,7 +208,7 @@ class ProtocolTest {
             if(expectedVersion!=null){
                 assertTrue("Use the loopback-only dry run",loop);assertEquals("PC Buddy QA",j.getString("pc_name"))
                 assertEquals(expectedVersion,j.getString("server_version"))
-                if(expectedVersion=="1.2.8") {
+                if(expectedVersion in setOf("1.2.8","1.2.9")) {
                     assertFalse("CPU fan must be absent",j.has("cpu_fan_rpm"))
                     assertFalse("GPU fan must be absent",j.has("gpu_fan_rpm"))
                     assertTrue("CPU temperature key remains",j.has("cpu_temp_c"))
@@ -186,6 +219,27 @@ class ProtocolTest {
                     assertTrue("Digest-verified fixture artwork",api.artwork(digest)?.isNotEmpty()==true)
                     val unauth=RemoteApi(Pairing.parse(code(p.origin,sha=p.pin,token=if(p.token=="0".repeat(64))"1".repeat(64) else "0".repeat(64))),open)
                     assertEquals(401,assertThrows(HttpFailure::class.java){unauth.artwork(digest)}.status)
+                }
+                if(expectedVersion=="1.2.9"){
+                    assertTrue(ControlStatus.supports(j,"display_off"));assertTrue(ControlStatus.supports(j,"quick_launch"))
+                    val id=QuickApps.from(j).first().id
+                    val unauth=RemoteApi(Pairing.parse(code(p.origin,sha=p.pin,token=if(p.token=="0".repeat(64))"1".repeat(64) else "0".repeat(64))),open)
+                    assertEquals(401,assertThrows(HttpFailure::class.java){unauth.displayOff()}.status)
+                    assertEquals(401,assertThrows(HttpFailure::class.java){unauth.launchApp(id)}.status)
+                    // Send invalid test bodies directly through pinned TLS, not through the validated production builder.
+                    fun reject(path:String,json:String):Int{
+                        val conn=open(URL(p.origin+path));try{
+                            conn.sslSocketFactory=javax.net.ssl.SSLContext.getInstance("TLS").apply{init(null,arrayOf<javax.net.ssl.TrustManager>(PinTrust(p)),null)}.socketFactory
+                            conn.instanceFollowRedirects=false;conn.connectTimeout=3200;conn.readTimeout=4200;conn.requestMethod="POST"
+                            conn.setRequestProperty("Content-Type","application/json");conn.setRequestProperty("Authorization","Bearer "+p.token)
+                            val data=json.toByteArray(Charsets.UTF_8);conn.doOutput=true;conn.setFixedLengthStreamingMode(data.size)
+                            conn.outputStream.use{it.write(data)};return conn.responseCode
+                        }finally{conn.disconnect()}
+                    }
+                    assertEquals(400,reject("/api/display/off","""{"unexpected":true}"""))
+                    assertEquals(400,reject("/api/launch","""{"id":"invalid"}"""))
+                    assertEquals(400,reject("/api/launch",JSONObject().put("id",id).put("extra",1).toString()))
+                    assertTrue(api.displayOff().getBoolean("ok"));assertTrue(api.launchApp(id).getBoolean("ok"))
                 }
                 for(cap in listOf("media","sleep","restart","power_timer"))assertTrue(cap,ControlStatus.supports(j,cap))
             }

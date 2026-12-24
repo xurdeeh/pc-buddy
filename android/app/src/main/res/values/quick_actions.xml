@@ -1,0 +1,8 @@
+<resources>
+    <string name="display_off">Погасить экраны</string>
+    <string name="quick_heading">Быстрые команды</string>
+    <string name="quick_subtitle">Запуск приложений на ПК</string>
+    <string name="quick_launch_action">Запустить на ПК: %1$s</string>
+    <string name="display_accepted">Команда отключения экранов отправлена</string>
+    <string name="quick_accepted">Команда запуска отправлена: %1$s</string>
+</resources>

@@ -77,11 +77,79 @@ class Controls127ScreenTest {
             assertTrue(find(root,"Приостановить").measuredHeight>=96)
             track.put("state","paused");invoke(a,"update",JSONObject::class.java to j);export("128-music-paused.png")
             assertTrue(find(root,"Воспроизвести").isEnabled)
+            j.getJSONObject("capabilities").put("display_off",true).put("quick_launch",true)
+            val demoApps=org.json.JSONArray()
+            for((i,entry) in listOf("Chrome" to "browser","Steam" to "game","Spotify" to "music").withIndex()){
+                demoApps.put(JSONObject().put("id",(i+1).toString().padStart(32,'0')).put("name",entry.first).put("icon",entry.second))
+            }
+            j.put("apps",demoApps);j.put("power_timer",JSONObject.NULL);track.put("state","playing")
+            invoke(a,"update",JSONObject::class.java to j);export("129-dashboard-top.png")
+            val scroll=nodes(root).filterIsInstance<android.widget.ScrollView>().first()
+            scroll.scrollTo(0,scroll.getChildAt(0).height)
+            export("129-dashboard-commands.png");assertTrue(find(root,"Steam").measuredHeight>=96)
+            scroll.scrollTo(0,0)
             j.remove("now_playing");field(a,"api").set(a,null)
             j.put("power_timer",JSONObject.NULL);invoke(a,"update",JSONObject::class.java to j)
             find(root,"Таймер").performClick();val dlg=ShadowDialog.getLatestDialog();assertTrue(dlg.isShowing)
             export("127-timer.png",dlg);dlg.dismiss()
         } finally {ctl.pause().stop().destroy()}
+    }
+    @Test fun v129ShowsOnlyFreshSupportedCommandsAndForgetsRemovedTiles(){
+        val ctl=Robolectric.buildActivity(MainActivity::class.java).setup();val a=ctl.get()
+        try {
+            invoke(a,"dashboard");val root=a.findViewById<View>(android.R.id.content)
+            val j=status()
+            fun refresh(){invoke(a,"update",JSONObject::class.java to j)}
+            fun visible(s:String)=nodes(root).any{it.isShown && it is TextView && it.text.toString()==s}
+            fun checkHidden(){assertFalse(visible("Погасить экраны"));assertFalse(visible("Быстрые команды"))}
+            refresh();checkHidden()
+            val caps=j.getJSONObject("capabilities").put("display_off",true).put("quick_launch",true)
+            fun item(n:Int)=JSONObject().put("id",n.toString(16).padStart(32,'0')).put("name","Программа $n").put("icon","app")
+            val apps=org.json.JSONArray();for(i in 1..5)apps.put(item(i));j.put("apps",apps);refresh()
+            assertTrue(find(root,"Погасить экраны").isEnabled);assertNotNull(find(root,"Быстрые команды"))
+            val first=find(root,"Программа 1");val third=find(root,"Программа 3")
+            assertSame("three tiles per row",first.parent,third.parent)
+            assertNotSame(first.parent,find(root,"Программа 4").parent)
+            assertSame(find(root,"Таймер").parent,find(root,"Погасить экраны").parent)
+            val previousFirst=first;refresh();assertSame("polling does not reconstruct tiles",previousFirst,find(root,"Программа 1"))
+            j.put("apps",org.json.JSONArray().put(item(5)));refresh()
+            assertFalse(visible("Программа 1"));assertTrue(visible("Программа 5"))
+            j.put("apps",org.json.JSONArray());refresh();assertFalse(visible("Быстрые команды"))
+            caps.put("display_off","true");refresh();checkHidden()
+            caps.put("display_off",true);j.put("apps",apps);refresh()
+            invoke(a,"offline",String::class.java to "Нет связи",Boolean::class.javaPrimitiveType!! to true);checkHidden()
+        } finally {ctl.pause().stop().destroy()}
+    }
+    @Test fun v129ActualTapsOnlySendCurrentPinnedIdsOnce(){
+        val ctl=Robolectric.buildActivity(MainActivity::class.java).setup();val a=ctl.get();val p=paired()
+        val calls=CopyOnWriteArrayList<Pair<String,String>>();val id="c".repeat(32)
+        val j=status();j.getJSONObject("capabilities").put("display_off",true).put("quick_launch",true)
+        j.put("apps",org.json.JSONArray().put(JSONObject().put("id",id).put("name","Почта").put("icon","app")))
+        val api=RemoteApi(p){u:URL->object:HttpsURLConnection(u){
+            val bytes=java.io.ByteArrayOutputStream()
+            override fun getResponseCode():Int {calls+=u.path to bytes.toString("UTF-8");return 200}
+            override fun getInputStream()=(if(u.path=="/api/status")j.toString()else """{"ok":true}""").byteInputStream()
+            override fun getOutputStream()=bytes;override fun connect(){};override fun disconnect(){};override fun usingProxy()=false
+            override fun getCipherSuite()="TLS";override fun getLocalCertificates():Array<Certificate>?=null;override fun getServerCertificates():Array<Certificate> = emptyArray()
+        }}
+        try{
+            field(a,"currentPair").set(a,p);field(a,"api").set(a,api);invoke(a,"dashboard");invoke(a,"update",JSONObject::class.java to j)
+            val root=a.findViewById<View>(android.R.id.content)
+            val phone=find(root,"Погасить экраны");val tile=find(root,"Почта")
+            phone.performClick();phone.performClick()
+            await{calls.any{it.first=="/api/status"} && !field(a,"busy").getBoolean(a)}
+            assertEquals(listOf("/api/display/off" to "{}"),calls.filter{it.first!="/api/status"})
+            tile.performClick();tile.performClick()
+            await{calls.count{it.first=="/api/status"}>=2 && !field(a,"busy").getBoolean(a)}
+            assertEquals("""{"id":"$id"}""",calls.single{it.first=="/api/launch"}.second)
+            // While a status read is pending, the visible last sample alone cannot authorize an old tap.
+            field(a,"sampledAt").setLong(a,android.os.SystemClock.elapsedRealtime()-QuickApps.MAX_AGE_MS)
+            tile.performClick();phone.performClick();assertFalse(field(a,"busy").getBoolean(a))
+            invoke(a,"enable");assertFalse(tile.isShown);assertFalse(phone.isShown)
+            invoke(a,"update",JSONObject::class.java to j);j.put("apps",org.json.JSONArray());invoke(a,"update",JSONObject::class.java to j)
+            tile.performClick();assertFalse(field(a,"busy").getBoolean(a))
+            assertEquals(2,calls.count{it.first!="/api/status"})
+        }finally{ctl.pause().stop().destroy()}
     }
     @Test fun featureVisibilityTracksPairedServerAndIgnoresLegacyFanMetrics(){
         val ctl=Robolectric.buildActivity(MainActivity::class.java).setup();val a=ctl.get()

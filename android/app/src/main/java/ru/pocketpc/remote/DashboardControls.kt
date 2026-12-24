@@ -27,7 +27,7 @@ import org.json.JSONObject
 internal class DashboardControls(
     private val a:Activity, lock:Button, shutdown:Button,
     private val mediaTap:(String)->Unit, private val powerTap:(String,Int?)->Unit,
-    private val cancelTap:()->Unit
+    private val cancelTap:()->Unit, private val quickTap:(QuickApp?)->Unit
 ):LinearLayout(a) {
     private val trackCard=NowPlayingCard(a)
     private var centerState:String?=null
@@ -39,6 +39,12 @@ internal class DashboardControls(
     private val firstGap=View(a);private val secondGap=View(a)
     private val timerGroup=col()
     private val timerButton=action("Таймер",R.drawable.ic_control_timer){showSheet()}
+    private val timerRow=row()
+    private val displayGap=View(a)
+    private val activeTimerGap=View(a)
+    private val displayButton=action(a.getString(R.string.display_off),R.drawable.ic_quick_display){quickTap(null)}
+    private val quickSection=QuickLaunchSection(a){app->quickTap(app)}
+    private val expireQuick=Runnable{bindQuick(null,false)}
     private val countdownBox=row()
     private val caption=label("",13,Signal.muted)
     private val remaining=label("",22,Signal.soft,true)
@@ -102,11 +108,11 @@ internal class DashboardControls(
         val top=row();addWeighted(top,lock);top.addView(firstGap,LayoutParams(d(8),1));addWeighted(top,sleep);addView(top)
         spacer(this,8)
         val bottom=row();addWeighted(bottom,restart);bottom.addView(secondGap,LayoutParams(d(8),1));addWeighted(bottom,shutdown);addView(bottom)
-        spacer(timerGroup,8);timerGroup.addView(timerButton)
+        spacer(timerGroup,8);addWeighted(timerRow,timerButton);timerRow.addView(displayGap,LayoutParams(d(8),1));addWeighted(timerRow,displayButton)
         countdownBox.apply{background=shape(Color.rgb(24,18,35));setPadding(d(11),d(8),d(8),d(8))}
         countdownBox.addView(ImageView(a).apply{setImageResource(R.drawable.ic_control_timer);imageTintList=ColorStateList.valueOf(Signal.soft);importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO},LayoutParams(d(21),d(21)))
         gap(countdownBox,10);val words=col().apply{addView(caption);addView(remaining)};addWeighted(countdownBox,words)
-        gap(countdownBox,6);countdownBox.addView(cancel);timerGroup.addView(countdownBox);addView(timerGroup)
+        gap(countdownBox,6);countdownBox.addView(cancel);timerGroup.addView(countdownBox);timerGroup.addView(activeTimerGap,LayoutParams(1,d(8)));timerGroup.addView(timerRow);addView(timerGroup);addView(quickSection)
     }
     fun showCover(bitmap:android.graphics.Bitmap?){trackCard.cover(bitmap)}
     fun render(status:JSONObject?,sampledAt:Long,enabled:Boolean,track:NowPlaying?=NowPlaying.from(status)) {
@@ -128,13 +134,29 @@ internal class DashboardControls(
         val supported=ControlStatus.supports(status,"power_timer")
         val t=if(supported)ControlStatus.timer(status)else null
         val empty=supported && status!=null && status.has("power_timer") && status.isNull("power_timer")
-        show(timerGroup,empty||t!=null);show(timerButton,empty);show(countdownBox,t!=null)
+        show(timerButton,empty);show(countdownBox,t!=null)
         timerButton.isEnabled=enabled&&empty;cancel.isEnabled=enabled && t!=null
         if(!enabled || !empty)sheet?.dismiss()
         removeCallbacks(tick);reading=t;sampleMs=sampledAt
+        removeCallbacks(expireQuick)
+        val now=SystemClock.elapsedRealtime()
+        val fresh=status!=null && QuickApps.fresh(sampledAt,now)
+        val hasQuick=bindQuick(if(fresh)status else null,enabled)
+        if(hasQuick)postDelayed(expireQuick,QuickApps.MAX_AGE_MS-(now-sampledAt))
         if(t!=null){caption.text=a.getString(R.string.timer_due,ControlStatus.scheduled(t.action));tick.run()}
     }
-    fun pause(){removeCallbacks(tick);sheet?.dismiss();sheet=null}
+    private fun bindQuick(status:JSONObject?,enabled:Boolean):Boolean {
+        val display=ControlStatus.supports(status,"display_off")
+        val apps=QuickApps.from(status)
+        val timer=timerButton.visibility==VISIBLE
+        val counting=countdownBox.visibility==VISIBLE
+        show(displayButton,display);displayButton.isEnabled=enabled && display
+        show(displayGap,display && timer);show(activeTimerGap,counting && display)
+        show(timerRow,timer || display);show(timerGroup,timer || counting || display)
+        quickSection.bind(apps,enabled)
+        return display || apps.isNotEmpty()
+    }
+    fun pause(){removeCallbacks(tick);removeCallbacks(expireQuick);bindQuick(null,false);sheet?.dismiss();sheet=null}
     override fun onDetachedFromWindow(){pause();super.onDetachedFromWindow()}
     override fun onWindowFocusChanged(hasWindowFocus:Boolean){
         super.onWindowFocusChanged(hasWindowFocus);removeCallbacks(tick);if(hasWindowFocus && reading!=null)tick.run()

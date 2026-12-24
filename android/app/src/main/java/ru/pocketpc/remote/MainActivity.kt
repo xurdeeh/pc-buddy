@@ -187,10 +187,11 @@ class MainActivity:Activity() {
         if(req==702 && result==RESULT_OK){val code=data?.getStringExtra("pair")?:return;secret.setText(code);scanned=code;if(active){scanned=null;connect(code)}}
     }
     private fun report(t:Throwable):String=when(t){
+        is StaleQuickStatus->"Данные устарели. Дождись связи с ПК и нажми ещё раз."
         is WrongWakeSubnet->"Это не сохранённая сеть ПК. Подключись к своему домашнему Wi-Fi."
         is WifiUnavailable->"Подключись к домашнему Wi-Fi, не гостевому. Если включён VPN, разреши локальную сеть или исключи из VPN только «"+getString(R.string.app_name)+"»."
         is SSLException->"Не удалось подтвердить сертификат ПК. Проверь время и получи новое приглашение на компьютере."
-        is HttpFailure->when(t.status){401,403->"Пара не авторизована. Подключи ПК заново.";409->when(t.reason){"timer_active"->"На ПК уже запущен таймер. Сначала отмени его.";"timer_not_active"->"Таймер уже не активен.";else->"Подтверждение истекло. Начни действие заново."};429->"Слишком много запросов. Подожди немного.";503->when(t.reason){
+        is HttpFailure->when(t.status){401,403->"Пара не авторизована. Подключи ПК заново.";404->if(t.reason=="unknown_app")"Команду удалили на ПК." else "Команда недоступна на этом ПК.";409->when(t.reason){"app_changed"->"Приложение изменилось. Добавь его заново на ПК.";"timer_active"->"На ПК уже запущен таймер. Сначала отмени его.";"timer_not_active"->"Таймер уже не активен.";else->"Подтверждение истекло. Начни действие заново."};429->"Слишком много запросов. Подожди немного.";503->when(t.reason){
             "action_unconfirmed"->"Результат не подтверждён. Проверь состояние ПК перед повтором."
             "media_unavailable"->"Windows не приняла медиакоманду."
             "timer_unavailable"->"Не удалось запустить таймер на ПК."
@@ -257,7 +258,7 @@ class MainActivity:Activity() {
         controls=DashboardControls(this,lock,shutdown,
             {key->command({it.media(key)},"Медиакоманда отправлена")},
             {action,delay->prepare(action,delay)},
-            {command({it.cancelTimer()},"Таймер отменён")})
+            {command({it.cancelTimer()},"Таймер отменён")},::quickCommand)
         page.addView(controls)
         space(page,15);extra=column()
         val more=button("Дополнительно  ▾"){}
@@ -452,6 +453,18 @@ class MainActivity:Activity() {
         }
     }
     private fun showStatus(message:String){status.text=message;status.visibility=View.VISIBLE}
+    private class StaleQuickStatus:Exception()
+    private fun quickCommand(app:QuickApp?){
+        val sample=sampledAt
+        if(!active || forgetting || !connected || busy || !QuickApps.fresh(sample,now()))return
+        if(app==null){if(!ControlStatus.supports(snapshot,"display_off"))return}
+        else if(app !in QuickApps.from(snapshot))return
+        // Recheck age on the worker too: a previous read may still occupy the queue.
+        command({remote->
+            if(!QuickApps.fresh(sample,now()))throw StaleQuickStatus()
+            if(app==null)remote.displayOff() else remote.launchApp(app.id)
+        },if(app==null)getString(R.string.display_accepted) else getString(R.string.quick_accepted,app.name))
+    }
     private fun command(fn:(RemoteApi)->JSONObject,msg:String){val a=api?:return;if(!connected||busy)return
         busy=true;handler.removeCallbacks(poller);enable()
         job({fn(a)},{busy=false;enable();Toast.makeText(this,msg,Toast.LENGTH_SHORT).show();poll()},{t->
