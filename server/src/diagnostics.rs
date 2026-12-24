@@ -85,6 +85,66 @@ async fn send(
         serde_json::from_slice(&data).map_err(|_| "test JSON")?,
     ))
 }
+#[cfg(test)]
+mod split_tls_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn small_unauthorized_post_sent_in_separate_tls_records_returns_401() {
+        let _isolated = api::CONTROL_TEST.lock().unwrap();
+        let rt = server::runtime().unwrap();
+        rt.block_on(async{
+            let host=Ipv4Addr::LOCALHOST;
+            let id=identity::fresh(host).unwrap();
+            let sock=TcpListener::bind((host,0)).unwrap();
+            let addr=sock.local_addr().unwrap();
+            let (stop,rx)=tokio::sync::oneshot::channel();
+            let task=tokio::spawn(server::serve(sock,server::Origin::TestLoop,server::tls(&id).unwrap(),api::Api::new(&id.token,api::Mode::DryRun),rx));
+            let mut roots=rustls::RootCertStore::empty();
+            roots.add(CertificateDer::from(id.cert.clone())).unwrap();
+            let c=rustls::ClientConfig::builder_with_provider(server::tls_provider())
+                .with_protocol_versions(&[&rustls::version::TLS13]).unwrap()
+                .with_root_certificates(roots).with_no_client_auth();
+            let tls=TlsConnector::from(Arc::new(c));
+            let tcp=tokio::net::TcpStream::connect(addr).await.unwrap();
+            let mut s=tls.connect(ServerName::IpAddress(host.into()),tcp).await.unwrap();
+            s.write_all(b"POST /api/display/off HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n").await.unwrap();
+            s.flush().await.unwrap();
+            let mut first=[0u8;1];
+            // A 401 followed by early close with pending request bytes can be
+            // converted into a connection reset by the Windows TCP stack.
+            assert!(tokio::time::timeout(Duration::from_millis(70),s.read(&mut first)).await.is_err(),"response sent before small request body");
+            s.write_all(b"{}").await.unwrap();s.flush().await.unwrap();
+            let mut output=Vec::new();
+            tokio::time::timeout(Duration::from_secs(2),s.read_to_end(&mut output)).await.unwrap().unwrap();
+            let response=String::from_utf8(output).unwrap();
+            assert!(response.starts_with("HTTP/1.1 401"),"{response}");
+            assert!(response.contains("\"error\":\"unauthorized\""));
+            // Known short but stalled bodies may not hold a connection until
+            // the normal request timeout. Large/chunked/Expect requests get
+            // immediate rejection without asking for or buffering their body.
+            for framing in [
+                "Content-Length: 2\r\n",
+                "Content-Length: 4096\r\n",
+                "Transfer-Encoding: chunked\r\n",
+                "Content-Length: 2\r\nExpect: 100-continue\r\n",
+            ] {
+                let tcp=tokio::net::TcpStream::connect(addr).await.unwrap();
+                let mut s=tls.connect(ServerName::IpAddress(host.into()),tcp).await.unwrap();
+                let header=format!("POST /api/launch HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nAuthorization: Bearer invalid\r\n{framing}\r\n");
+                s.write_all(header.as_bytes()).await.unwrap();s.flush().await.unwrap();
+                let mut output=Vec::new();
+                tokio::time::timeout(Duration::from_secs(1),s.read_to_end(&mut output)).await.unwrap().unwrap();
+                assert!(String::from_utf8_lossy(&output).starts_with("HTTP/1.1 401"),"{framing}: {output:?}");
+            }
+            // Rejected requests did not consume the fixture's launch cooldown.
+            let (code,_)=send(addr,&id.cert,host,&id.token,"/api/launch",Some(json!({"id":"11111111111111111111111111111111"}))).await.unwrap();
+            assert_eq!(code,200);
+            let _=stop.send(());task.await.unwrap().unwrap();
+        });
+    }
+}
 fn check(b: bool, n: &str) -> Result<(), String> {
     if b {
         Ok(())

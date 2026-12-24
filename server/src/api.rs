@@ -2,7 +2,10 @@
 mod timer;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
-use hyper::{body::Incoming, Method, Request, Response, StatusCode};
+use hyper::{
+    body::{Body, Incoming},
+    Method, Request, Response, StatusCode,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -20,7 +23,7 @@ pub fn cancel_local_power_timer() -> bool {
     timer::cancel_local_power_timer()
 }
 #[cfg(test)]
-static CONTROL_TEST: Mutex<()> = Mutex::new(());
+pub(crate) static CONTROL_TEST: Mutex<()> = Mutex::new(());
 
 pub type Resp = Response<Full<Bytes>>;
 const MAX_BODY: usize = 2048;
@@ -491,6 +494,23 @@ async fn dispatch(api: Arc<Api>, ip: IpAddr, r: Request<Incoming>, deadline: Ins
         || !api.authorized(h.headers.get("authorization").map(|v| v.as_bytes()))
     {
         api.record_bad(ip);
+        // Briefly discard only a small, fixed-length POST body. Java may send
+        // headers and body in separate TLS records. Closing the Windows socket
+        // before receiving those few bytes can reset it before the client sees
+        // our 401. Never parse unauthenticated bytes or enter action handlers.
+        if h.method == Method::POST
+            && !h.headers.contains_key("expect")
+            && !h.headers.contains_key("transfer-encoding")
+            && b.size_hint()
+                .exact()
+                .is_some_and(|n| (1..=MAX_BODY as u64).contains(&n))
+        {
+            let until = deadline.min(Instant::now() + Duration::from_millis(250));
+            if until > Instant::now() {
+                let _ = tokio::time::timeout_at(until.into(), Limited::new(b, MAX_BODY).collect())
+                    .await;
+            }
+        }
         return error(401, "unauthorized");
     }
     if h.headers.contains_key("origin") || h.headers.contains_key("content-encoding") {
