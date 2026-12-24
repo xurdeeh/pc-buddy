@@ -2,6 +2,8 @@
 //! The caller owns the server, address, token lifetime and certificate validation.
 #[path = "pair_tray.rs"]
 mod pair_tray;
+#[path = "pair_quick_dialog.rs"]
+mod quick_dialog;
 use qrcode::{Color, EcLevel, QrCode};
 use std::{
     cell::{Cell, RefCell},
@@ -28,6 +30,7 @@ const REVEAL: u16 = 102;
 const SUMMARY: u16 = 103;
 const CHECK_UPDATE: u16 = 104;
 const CANCEL_TIMER: u16 = 105;
+const QUICK_APPS: u16 = 106;
 const UPDATE_TIMER: usize = 3;
 const UPDATE_DONE: u32 = WM_APP + 32;
 use crate::update_watch::{self, Action, Click, Status, Watch};
@@ -102,6 +105,7 @@ impl Reveal {
 }
 fn button_name(id: u16, mode: Reveal) -> &'static str {
     match (id, mode) {
+        (QUICK_APPS, _) => "Настроить команды",
         (CANCEL_TIMER, _) => "Отменить",
         (REVEAL, Reveal::Hidden) => "Показать QR",
         (REVEAL, Reveal::Qr) => "Показать код",
@@ -177,6 +181,8 @@ impl Invite {
     }
 }
 struct State {
+    quick_count: Cell<Option<usize>>,
+    quick: quick_dialog::Jobs,
     live: Live,
     timer: Cell<Option<UiTimer>>,
     hot: Cell<HWND>,
@@ -394,7 +400,7 @@ fn layout_dpi(native: u32, w: i32, h: i32) -> u32 {
     }
     native
         .min((w as u32 * 96 / 710).max(64))
-        .min((h as u32 * 96 / 552).max(64))
+        .min((h as u32 * 96 / 612).max(64))
 }
 fn dpi(hwnd: HWND) -> u32 {
     unsafe {
@@ -506,8 +512,9 @@ unsafe fn update_accessible(hwnd: HWND, v: &Reading) {
         .as_ref()
         .and_then(|s| s.timer.get())
         .map_or_else(String::new, |t| format!(" {}.", t.label()));
+    let quick = quick_caption(state.as_ref().and_then(|s| s.quick_count.get()));
     let text = format!(
-        "{network}. {}. ЦП {}, {}. ГП {}. ОЗУ {}. Видеопамять {}.{timer} {hint}",
+        "{quick}. {network}. {}. ЦП {}, {}. ГП {}. ОЗУ {}. Видеопамять {}.{timer} {hint}",
         v.text(),
         percent(v.cpu),
         temp(v.ct),
@@ -982,7 +989,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 );
                 return 1;
             }
-            if it.ty == 4 && [COPY, REVEAL, CHECK_UPDATE, CANCEL_TIMER].contains(&(it.id as u16)) {
+            if it.ty == 4
+                && [COPY, REVEAL, CHECK_UPDATE, CANCEL_TIMER, QUICK_APPS].contains(&(it.id as u16))
+            {
                 let id = it.id as u16;
                 let (caption, accent) = if id == CHECK_UPDATE {
                     let w = s.updates.borrow();
@@ -1062,7 +1071,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let area = work_area(hwnd);
             let d = GetDpiForWindow(hwnd).clamp(96, 120);
             m.ptMinTrackSize.x = px(d, 744).min(area.right - area.left);
-            m.ptMinTrackSize.y = px(d, 532).min(area.bottom - area.top);
+            m.ptMinTrackSize.y = px(d, 592).min(area.bottom - area.top);
             0
         }
         WM_COMMAND => {
@@ -1070,6 +1079,18 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 return 0;
             }
             let id = wp as u16;
+            if id == QUICK_APPS {
+                if !s.smoke
+                    && IsWindowEnabled(hwnd) != 0
+                    && lp != 0
+                    && lp as HWND == GetDlgItem(hwnd, id as i32)
+                    && IsWindowVisible(lp as HWND) != 0
+                {
+                    quick_dialog::manage(hwnd, s);
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                return 0;
+            }
             if id == CANCEL_TIMER {
                 let button = GetDlgItem(hwnd, id as i32);
                 if s.smoke
@@ -1210,6 +1231,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             InvalidateRect(hwnd, null(), 0);
             0
         }
+        WM_TIMER if wp == quick_dialog::JOB_TIMER => {
+            quick_dialog::poll(hwnd, s);
+            0
+        }
         WM_TIMER if wp == UPDATE_TIMER => {
             if let Some(schedule) = s.schedule.get() {
                 let (next, due, wait) = schedule.tick(Instant::now());
@@ -1336,7 +1361,7 @@ unsafe fn test_button_feedback(parent: HWND, s: &State) -> Result<(), String> {
             Ok(color)
         }
     };
-    for id in [REVEAL, COPY, CHECK_UPDATE, CANCEL_TIMER] {
+    for id in [REVEAL, COPY, CHECK_UPDATE, CANCEL_TIMER, QUICK_APPS] {
         let b = GetDlgItem(parent, id as i32);
         if b.is_null() {
             return Err("Не найдена кнопка PC Buddy".into());
@@ -1456,11 +1481,16 @@ unsafe fn accessible_summary(hwnd: HWND) -> Result<String, String> {
     Ok(value)
 }
 unsafe fn gui_smoke(hwnd: HWND, s: &State) -> Result<(), String> {
+    quick_dialog::smoke(hwnd, s)?;
     set_panel_timer(hwnd, s, UiTimer::new("shutdown", 1782));
     test_button_feedback(hwnd, s)?;
     let cancel = GetDlgItem(hwnd, CANCEL_TIMER as i32);
     let check = GetDlgItem(hwnd, CHECK_UPDATE as i32);
-    if IsWindowVisible(cancel) == 0 || GetNextDlgTabItem(hwnd, check, 0) != cancel {
+    let quick = GetDlgItem(hwnd, QUICK_APPS as i32);
+    if IsWindowVisible(cancel) == 0
+        || GetNextDlgTabItem(hwnd, check, 0) != quick
+        || GetNextDlgTabItem(hwnd, quick, 0) != cancel
+    {
         return Err("Кнопка отмены не отображена или пропущена при навигации Tab".into());
     }
     let summary = GetDlgItem(hwnd, SUMMARY as i32);
@@ -1691,6 +1721,12 @@ fn run_mode(
         Invite::new(pairing, address, if smoke { "Демо" } else { "В сети" })?
     };
     let state = Box::new(State {
+        quick: Default::default(),
+        quick_count: Cell::new(if smoke {
+            Some(0)
+        } else {
+            crate::quick_apps::list_local().ok().map(|apps| apps.len())
+        }),
         live: Live::new(smoke),
         timer: Cell::new(None),
         hot: Cell::new(null_mut()),
@@ -1745,7 +1781,7 @@ fn run_mode(
         }
         let _class = Unregister(atom != 0, &class, instance);
         let d = GetDpiForSystem().max(96);
-        let mut wr = rect(0, 0, px(d, 960), px(d, 590));
+        let mut wr = rect(0, 0, px(d, 960), px(d, 650));
         let style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
         AdjustWindowRectExForDpi(&mut wr, style, 0, WS_EX_CONTROLPARENT, d);
         let available = work_area(null_mut());
@@ -1799,6 +1835,7 @@ fn run_mode(
             (REVEAL, button_name(REVEAL, Reveal::Hidden)),
             (COPY, button_name(COPY, Reveal::Hidden)),
             (CHECK_UPDATE, &*Status::Idle.caption()),
+            (QUICK_APPS, button_name(QUICK_APPS, Reveal::Hidden)),
             (CANCEL_TIMER, "Отменить таймер питания"),
         ] {
             let btn = CreateWindowExW(
@@ -1975,7 +2012,7 @@ pub fn self_test() -> Result<(), String> {
 pub fn preview(path: &std::path::Path) -> Result<(), String> {
     use std::io::Write;
     const W: i32 = 960;
-    const H: i32 = 590;
+    const H: i32 = 650;
     if !path
         .extension()
         .and_then(|e| e.to_str())
@@ -1984,6 +2021,8 @@ pub fn preview(path: &std::path::Path) -> Result<(), String> {
         return Err("Предпросмотр сохраняется только как файл .bmp".into());
     }
     let state = State {
+        quick: Default::default(),
+        quick_count: Cell::new(Some(3)), // Illustration, never the user's real allowlist.
         live: Live::new(true),
         // Static synthetic state only, never inspect a live timer from a preview.
         timer: Cell::new(
@@ -2044,6 +2083,13 @@ pub fn preview(path: &std::path::Path) -> Result<(), String> {
         }
         let prev = SelectObject(dc, bmp);
         panel(dc, W, H, 96, &state, true, false);
+        if path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.ends_with("-quick-dialog"))
+        {
+            quick_dialog::preview(dc, W, H, &state);
+        }
         GdiFlush();
         let pixels = std::slice::from_raw_parts(data.cast::<u8>(), (W * H * 4) as usize).to_vec();
         SelectObject(dc, prev);

@@ -231,7 +231,7 @@ fn geom(w: i32, h: i32, d: u32, timer: bool) -> (RECT, RECT, [RECT; 2]) {
     let k = |v| px(d, v);
     let pad = k(32);
     let y = lower_y(h, d);
-    let bottom = h - k(if timer { 88 } else { 41 });
+    let bottom = quick_row(w, h, d, timer).top - k(5);
     let l = rect(pad, y + k(12), w * 36 / 100, bottom);
     let q = rect(w * 38 / 100, y + k(8), w * 66 / 100, bottom - k(2));
     let x = w * 68 / 100;
@@ -239,6 +239,29 @@ fn geom(w: i32, h: i32, d: u32, timer: bool) -> (RECT, RECT, [RECT; 2]) {
     let first = rect(x, cy, w - pad, cy + k(33));
     let second = rect(x, cy + k(40), w - pad, cy + k(73));
     (l, q, [second, first])
+}
+fn quick_row(w: i32, h: i32, d: u32, timer: bool) -> RECT {
+    let bottom = if timer { timer_box(w, h, d).top } else { h - px(d, 35) };
+    rect(px(d, 32), bottom - px(d, 60), w - px(d, 32), bottom)
+}
+fn quick_button(w: i32, h: i32, d: u32, timer: bool) -> RECT {
+    let r = quick_row(w, h, d, timer);
+    rect(r.right - px(d, 195), r.top + px(d, 13), r.right, r.bottom - px(d, 13))
+}
+fn quick_caption(count: Option<usize>) -> String {
+    match count {
+        Some(0) => "Добавьте приложения для запуска с телефона".into(),
+        Some(n) => {
+            let words = match (n % 100, n % 10) {
+                (11..=14, _) => "приложений доступно",
+                (_, 1) => "приложение доступно",
+                (_, 2..=4) => "приложения доступны",
+                _ => "приложений доступно",
+            };
+            format!("{n} {words} с телефона")
+        }
+        None => "Откройте настройки, чтобы проверить список".into(),
+    }
 }
 fn timer_box(w: i32, h: i32, d: u32) -> RECT {
     rect(px(d, 32), h - px(d, 84), w - px(d, 32), h - px(d, 36))
@@ -325,6 +348,7 @@ unsafe fn layout(hwnd: HWND, s: &State) {
         (REVEAL, reveal),
         (CHECK_UPDATE, check_box(r.right, d)),
         (CANCEL_TIMER, cancel_box(r.bottom, d)),
+        (QUICK_APPS, quick_button(r.right, r.bottom, d, s.timer.get().is_some())),
     ] {
         let child = GetDlgItem(hwnd, id as i32);
         if !child.is_null() {
@@ -712,6 +736,16 @@ unsafe fn panel(
             );
         }
     }
+    let row = quick_row(w, h, d, s.timer.get().is_some());
+    let cfg = quick_button(w, h, d, s.timer.get().is_some());
+    brush(dc, &rect(row.left, row.top, row.right, row.top + 1), RULE);
+    draw(rect(row.left, row.top + k(7), cfg.left - k(8), row.top + k(32)),
+        "Быстрые команды", 18, 650, HEAD);
+    draw(rect(row.left, row.top + k(30), cfg.left - k(8), row.bottom - k(4)),
+        &quick_caption(s.quick_count.get()), 13, 400, MUTED);
+    if include_buttons {
+        button(dc, cfg, QUICK_APPS, button_name(QUICK_APPS, s.render_mode()), 0, d);
+    }
     if let Some(timer) = s.timer.get() {
         paint_timer(dc, w, h, d, timer, include_buttons);
     }
@@ -792,6 +826,18 @@ mod signal_tests {
             let progress_top = y - px(d, 20);
             let gap = progress_top - temperature_bottom;
             assert!(gap >= 0 && gap <= px(d, 17));
+        }
+    }
+    #[test]
+    fn quick_commands_have_a_separate_row_above_timer_and_footer() {
+        for (w, h, native) in [(960, 650, 96), (710, 488, 96), (1000, 510, 192), (1340, 680, 144)] {
+            let d = layout_dpi(native, w, h);
+            for timer in [false, true] {
+                let (_, qr, controls) = geom(w, h, d, timer);
+                let boundary = if timer { timer_box(w, h, d).top } else { h - px(d, 35) };
+                assert!(qr.bottom + px(d, 54) <= boundary);
+                assert!(controls[0].bottom + px(d, 50) <= boundary);
+            }
         }
     }
     #[test]
