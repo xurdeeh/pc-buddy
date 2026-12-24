@@ -163,7 +163,7 @@ pub fn run() -> Result<String, String> {
   let req=|p:&'static str,body|send(addr,&id.cert,host,&id.token,p,body);
   check(send(addr,&id.cert,host,"","/api/status",None).await?.0==401,"missing token")?;
   check(send(addr,&id.cert,host,"deliberately-not-a-token","/api/status",None).await?.0==401,"invalid token")?;
-  let (s,v)=req("/api/status",None).await?;check(s==200&&v["pc_name"]=="PC Buddy QA"&&v["ram_total_bytes"].as_u64().unwrap_or(0)>0&&v["ram_used_bytes"].as_u64().unwrap_or(0)>0&&v["apps"].as_array().is_some_and(|x|x.len()==3)&&v["capabilities"]["display_off"]==true&&v["capabilities"]["quick_launch"]==true,"fixture status")?;
+  let (s,v)=req("/api/status",None).await?;check(s==200&&v["pc_name"]=="PC Buddy QA"&&v["ram_total_bytes"].as_u64().unwrap_or(0)>0&&v["ram_used_bytes"].as_u64().unwrap_or(0)>0&&v["apps"].as_array().is_some_and(|x|x.len()==3)&&v["capabilities"]["display_off"]==true&&v["capabilities"]["quick_launch"]==true&&v["network"]==json!({"kind":"ethernet","download_bps":125000000,"upload_bps":8400000}),"fixture status")?;
   tokio::time::sleep(Duration::from_millis(2200)).await;let (s,v)=req("/api/status",None).await?;check(s==200&&v["cpu_percent"].as_f64().is_some_and(|p|(0.0..=100.0).contains(&p)),"cached fixture utilization")?;
   check(req("/api/unknown",None).await?.0==404,"unknown route")?;
   check(send(addr,&id.cert,host,"","/api/media/artwork",None).await?.0==401,"private artwork")?;

@@ -224,7 +224,8 @@ impl Api {
         let mut v = if self.mode == Mode::DryRun {
             json!({"cpu_percent":12.5,"ram_used_bytes":536870912u64,"ram_total_bytes":2147483648u64,
                 "gpu_name":null,"gpu_percent":null,"gpu_temp_c":null,"vram_used_bytes":null,"vram_total_bytes":null,
-                "gpu_source":null,"gpu_sample_age_ms":null,"cpu_temp_c":null,"volume_percent":null,"muted":null})
+                "gpu_source":null,"gpu_sample_age_ms":null,"cpu_temp_c":null,"volume_percent":null,"muted":null,
+                "network":{"kind":"ethernet","download_bps":125000000,"upload_bps":8400000}})
         } else {
             crate::pc::system_status()
         };
@@ -1024,6 +1025,10 @@ mod controls129_tests {
         let v = Api::new("fixture", Mode::DryRun).metrics();
         assert_eq!(v["capabilities"]["quick_launch"], true);
         assert_eq!(v["capabilities"]["display_off"], true);
+        assert_eq!(
+            v["network"],
+            json!({"kind":"ethernet","download_bps":125000000,"upload_bps":8400000})
+        );
         let apps = v["apps"].as_array().unwrap();
         assert_eq!(apps.len(), 3);
         assert_eq!(

@@ -1,5 +1,6 @@
 //! Windows host operations. Arguments are fixed locally: no shell or client executable paths.
 mod controls;
+mod network;
 pub use controls::{media_before, MediaKey};
 use serde_json::{json, Value};
 use std::ffi::c_void;
@@ -573,7 +574,9 @@ fn status_with_audio(audio: AudioValue) -> Value {
     let ram = physical_memory();
     let g = gpu();
     let cpu_temp = cpu_sensor::cpu_temperature();
-    status_from_readings(cpu, ram, g, cpu_temp, audio)
+    let mut result = status_from_readings(cpu, ram, g, cpu_temp, audio);
+    result["network"] = json!(network::throughput());
+    result
 }
 fn status_from_readings(
     cpu: Option<f64>,
