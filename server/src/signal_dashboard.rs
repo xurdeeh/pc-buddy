@@ -11,6 +11,73 @@ const DEMO_URI: &str = "POCKET-REMOTE-DEMO-ONLY:THIS-IS-NOT-A-PAIRING-CODE-AND-C
 #[path = "signal_art.rs"]
 mod art;
 const ANIM: usize = 2;
+const MAX_NETWORK_BPS: u64 = 1_000_000_000_000;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NetworkKind {
+    Ethernet,
+    Wifi,
+}
+impl NetworkKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Ethernet => "Ethernet",
+            Self::Wifi => "Wi-Fi",
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NetworkReading {
+    kind: NetworkKind,
+    download_bps: u64,
+    upload_bps: u64,
+}
+impl NetworkReading {
+    fn parse(value: &serde_json::Value) -> Option<Self> {
+        let kind = match value["kind"].as_str()? {
+            "ethernet" => NetworkKind::Ethernet,
+            "wifi" => NetworkKind::Wifi,
+            _ => return None,
+        };
+        let rate = |key: &str| value[key].as_u64().filter(|n| *n <= MAX_NETWORK_BPS);
+        Some(Self {
+            kind,
+            download_bps: rate("download_bps")?,
+            upload_bps: rate("upload_bps")?,
+        })
+    }
+}
+fn network_rate(bps: u64) -> (String, &'static str) {
+    let (scale, unit) = match bps {
+        0..=999 => (1, "бит/с"),
+        1000..=999_999 => (1000, "Кбит/с"),
+        1_000_000..=999_999_999 => (1_000_000, "Мбит/с"),
+        _ => (1_000_000_000, "Гбит/с"),
+    };
+    let tenths = bps.saturating_mul(10).saturating_add(scale / 2) / scale;
+    let whole = tenths / 10;
+    let digit = tenths % 10;
+    (
+        if digit == 0 {
+            whole.to_string()
+        } else {
+            format!("{whole},{digit}")
+        },
+        unit,
+    )
+}
+fn network_spoken(network: Option<NetworkReading>) -> String {
+    match network {
+        Some(n) => {
+            let (down, down_unit) = network_rate(n.download_bps);
+            let (up, up_unit) = network_rate(n.upload_bps);
+            format!(
+                "Скорость сети {}. Загрузка {down} {down_unit}, отдача {up} {up_unit}.",
+                n.kind.label()
+            )
+        }
+        None => "Скорость сети. Нет данных.".into(),
+    }
+}
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Reading {
     cpu: Option<f64>,
@@ -20,6 +87,7 @@ struct Reading {
     ram: Option<(u64, u64)>,
     vram: Option<(u64, u64)>,
     gpu_stale: bool,
+    network: Option<NetworkReading>,
 }
 impl Reading {
     fn parse(v: &serde_json::Value) -> Self {
@@ -35,6 +103,7 @@ impl Reading {
             .is_some_and(|age| age >= GPU_STALE_MS);
         Self {
             gpu_stale,
+            network: NetworkReading::parse(&v["network"]),
             cpu: pct("cpu_percent"),
             gpu: pct("gpu_percent").filter(|_| !gpu_stale),
             ct: temp("cpu_temp_c"),
@@ -46,6 +115,11 @@ impl Reading {
     fn demo() -> Self {
         Self {
             gpu_stale: false,
+            network: Some(NetworkReading {
+                kind: NetworkKind::Ethernet,
+                download_bps: 125_000_000,
+                upload_bps: 8_400_000,
+            }),
             cpu: Some(17.),
             gpu: Some(32.),
             ct: Some(46.),
@@ -117,6 +191,7 @@ struct Live {
     result: std::sync::Arc<std::sync::Mutex<Option<(Instant, Reading)>>>,
     last: Cell<Option<Instant>>,
     received: Cell<Option<Instant>>,
+    visible_since: Cell<Option<Instant>>,
     origin: Instant,
     blink: Cell<bool>,
 }
@@ -133,6 +208,7 @@ impl Live {
             result: Arc::new(std::sync::Mutex::new(None)),
             last: Cell::new(None),
             received: Cell::new(None),
+            visible_since: Cell::new(None),
             origin: Instant::now(),
             blink: Cell::new(false),
         }
@@ -177,6 +253,35 @@ impl Live {
         };
         blink.min(sample).clamp(16, 1000)
     }
+    fn begin_visible(&self, now: Instant) {
+        self.last.set(None);
+        self.received.set(None);
+        self.value.set(Reading::default());
+        self.visible_since.set(Some(now));
+    }
+    fn refresh_reading(&self, now: Instant) -> bool {
+        let fresh = self
+            .result
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+            .filter(|(at, _)| {
+                self.visible_since.get().is_none_or(|start| *at >= start)
+                    && now.saturating_duration_since(*at) < Duration::from_secs(10)
+            });
+        let expired = self
+            .received
+            .get()
+            .is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_secs(10));
+        if let Some((at, value)) = fresh {
+            self.received.set(Some(at));
+            self.value.set(value);
+        } else if expired {
+            self.received.set(None);
+            self.value.set(Reading::default());
+        }
+        fresh.is_some() || expired
+    }
     unsafe fn tick(&self, hwnd: HWND) {
         if self.closed.get() || IsWindowVisible(hwnd) == 0 {
             return;
@@ -188,24 +293,7 @@ impl Live {
         {
             self.request();
         }
-        let fresh = self
-            .result
-            .lock()
-            .ok()
-            .and_then(|mut slot| slot.take())
-            .filter(|(at, _)| at.elapsed() < Duration::from_secs(10));
-        let expired = self
-            .received
-            .get()
-            .is_some_and(|at| at.elapsed() >= Duration::from_secs(10));
-        if let Some((at, value)) = fresh {
-            self.received.set(Some(at));
-            self.value.set(value);
-        } else if expired {
-            self.received.set(None);
-            self.value.set(Reading::default());
-        }
-        if fresh.is_some() || expired {
+        if self.refresh_reading(Instant::now()) {
             let mut bounds = rect(0, 0, 0, 0);
             GetClientRect(hwnd, &mut bounds);
             bounds.bottom = lower_y(bounds.bottom, dpi(hwnd));
@@ -220,8 +308,15 @@ impl Live {
         }
     }
 }
-fn lower_y(h: i32, d: u32) -> i32 {
+fn metric_y(h: i32, d: u32) -> i32 {
     (h * 50 / 100).clamp(px(d, 282), px(d, 295))
+}
+fn network_box(w: i32, h: i32, d: u32) -> RECT {
+    let top = metric_y(h, d);
+    rect(px(d, 32), top, w - px(d, 32), top + px(d, 68))
+}
+fn lower_y(h: i32, d: u32) -> i32 {
+    metric_y(h, d) + px(d, 84)
 }
 fn face_box(d: u32) -> RECT {
     let k = |v| px(d, v);
@@ -241,12 +336,21 @@ fn geom(w: i32, h: i32, d: u32, timer: bool) -> (RECT, RECT, [RECT; 2]) {
     (l, q, [second, first])
 }
 fn quick_row(w: i32, h: i32, d: u32, timer: bool) -> RECT {
-    let bottom = if timer { timer_box(w, h, d).top } else { h - px(d, 35) };
+    let bottom = if timer {
+        timer_box(w, h, d).top
+    } else {
+        h - px(d, 35)
+    };
     rect(px(d, 32), bottom - px(d, 60), w - px(d, 32), bottom)
 }
 fn quick_button(w: i32, h: i32, d: u32, timer: bool) -> RECT {
     let r = quick_row(w, h, d, timer);
-    rect(r.right - px(d, 195), r.top + px(d, 13), r.right, r.bottom - px(d, 13))
+    rect(
+        r.right - px(d, 195),
+        r.top + px(d, 13),
+        r.right,
+        r.bottom - px(d, 13),
+    )
 }
 fn quick_caption(count: Option<usize>) -> String {
     match count {
@@ -348,7 +452,10 @@ unsafe fn layout(hwnd: HWND, s: &State) {
         (REVEAL, reveal),
         (CHECK_UPDATE, check_box(r.right, d)),
         (CANCEL_TIMER, cancel_box(r.bottom, d)),
-        (QUICK_APPS, quick_button(r.right, r.bottom, d, s.timer.get().is_some())),
+        (
+            QUICK_APPS,
+            quick_button(r.right, r.bottom, d, s.timer.get().is_some()),
+        ),
     ] {
         let child = GetDlgItem(hwnd, id as i32);
         if !child.is_null() {
@@ -400,6 +507,114 @@ fn decimal(v: f64) -> String {
         .trim_end_matches('.')
         .replace('.', ",")
 }
+unsafe fn paint_network(dc: HDC, r: RECT, d: u32, network: Option<NetworkReading>) {
+    let k = |v| px(d, v);
+    let f = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
+    let draw =
+        |bounds, text: &str, sz, weight, col| label(dc, bounds, text, k(sz), weight, col, f, false);
+    if let Some(g) = art::Art::new(dc) {
+        g.pill(
+            r,
+            k(12) as f32,
+            (0xff11131c, 0xff11131b),
+            Some((0xff393742, 0xff343b4b, k(1) as f32)),
+        );
+    } else {
+        brush(dc, &r, rgb(17, 19, 28));
+    }
+    let left = r.left + k(16);
+    let split = left + k(161);
+    let right = r.right - k(16);
+    let mid = split + (right - split) / 2;
+    draw(
+        rect(left, r.top + k(9), split - k(8), r.top + k(35)),
+        "Скорость сети",
+        17,
+        650,
+        HEAD,
+    );
+    let Some(n) = network else {
+        draw(
+            rect(split, r.top + k(10), right, r.bottom - k(10)),
+            "Нет данных о скорости сети",
+            14,
+            400,
+            MUTED,
+        );
+        return;
+    };
+    draw(
+        rect(left, r.top + k(34), split - k(8), r.bottom - k(10)),
+        n.kind.label(),
+        14,
+        400,
+        MUTED,
+    );
+    brush(
+        dc,
+        &rect(mid, r.top + k(13), mid + 1, r.bottom - k(13)),
+        RULE,
+    );
+    let horizontal = (mid - split) >= k(300);
+    for (x, end, caption, arrow, value, accent) in [
+        (split, mid - k(12), "Загрузка", "↓", n.download_bps, MINT),
+        (
+            mid + k(16),
+            right,
+            "Отдача",
+            "↑",
+            n.upload_bps,
+            rgb(105, 157, 255),
+        ),
+    ] {
+        let (num, unit) = network_rate(value);
+        let arrow_r = rect(x, r.top + k(7), x + k(18), r.bottom - k(7));
+        draw(arrow_r, arrow, 24, 600, accent);
+        let label_x = x + k(23);
+        let (caption_r, val_r) = if horizontal {
+            let at = label_x + k(80);
+            (
+                rect(label_x, r.top + k(9), at, r.bottom - k(9)),
+                rect(at, r.top + k(7), end, r.bottom - k(7)),
+            )
+        } else {
+            (
+                rect(label_x, r.top + k(5), end, r.top + k(29)),
+                rect(label_x, r.top + k(27), end, r.bottom - k(5)),
+            )
+        };
+        draw(caption_r, caption, 14, 450, MUTED);
+        let font_size = if horizontal { 23 } else { 20 };
+        // Measure the exact value so the unit follows "0" and "1000" without an arbitrary gap.
+        let fnt = font(k(font_size), 650, false);
+        let num_width = if fnt.is_null() {
+            k(75)
+        } else {
+            let old = SelectObject(dc, fnt);
+            let mut size: windows_sys::Win32::Foundation::SIZE = zeroed();
+            let text = wide(&num);
+            GetTextExtentPoint32W(dc, text.as_ptr(), (text.len() - 1) as i32, &mut size);
+            SelectObject(dc, old);
+            DeleteObject(fnt);
+            size.cx.max(k(8))
+        };
+        let unit_left = (val_r.left + num_width + k(8)).min(val_r.right);
+        draw(
+            rect(val_r.left, val_r.top, unit_left, val_r.bottom),
+            &num,
+            font_size,
+            650,
+            HEAD,
+        );
+        draw(
+            rect(unit_left, val_r.top, val_r.right, val_r.bottom),
+            unit,
+            13,
+            400,
+            MUTED,
+        );
+    }
+}
 unsafe fn panel(
     dc: HDC,
     w: i32,
@@ -418,7 +633,7 @@ unsafe fn panel(
     let g = art::Art::new(dc);
     let v = s.live.value.get();
     let pad = k(32);
-    let y = lower_y(h, d);
+    let y = metric_y(h, d);
     let fg = MINT;
     let (intro, qr, btn) = geom(w, h, d, s.timer.get().is_some());
     brush(dc, &rect(0, 0, w, h), BG);
@@ -598,10 +813,12 @@ unsafe fn panel(
             }
         }
     }
+    paint_network(dc, network_box(w, h, d), d, v.network);
     if header_only {
         return;
     }
-    brush(dc, &rect(pad, y, w - pad, y + 1), RULE);
+    let line = lower_y(h, d);
+    brush(dc, &rect(pad, line, w - pad, line + 1), RULE);
     let mid = (intro.top + intro.bottom) / 2;
     if s.render_mode() != Reveal::Text {
         let tall = k(76);
@@ -739,12 +956,34 @@ unsafe fn panel(
     let row = quick_row(w, h, d, s.timer.get().is_some());
     let cfg = quick_button(w, h, d, s.timer.get().is_some());
     brush(dc, &rect(row.left, row.top, row.right, row.top + 1), RULE);
-    draw(rect(row.left, row.top + k(7), cfg.left - k(8), row.top + k(32)),
-        "Быстрые команды", 18, 650, HEAD);
-    draw(rect(row.left, row.top + k(30), cfg.left - k(8), row.bottom - k(4)),
-        &quick_caption(s.quick_count.get()), 13, 400, MUTED);
+    draw(
+        rect(row.left, row.top + k(7), cfg.left - k(8), row.top + k(32)),
+        "Быстрые команды",
+        18,
+        650,
+        HEAD,
+    );
+    draw(
+        rect(
+            row.left,
+            row.top + k(30),
+            cfg.left - k(8),
+            row.bottom - k(4),
+        ),
+        &quick_caption(s.quick_count.get()),
+        13,
+        400,
+        MUTED,
+    );
     if include_buttons {
-        button(dc, cfg, QUICK_APPS, button_name(QUICK_APPS, s.render_mode()), 0, d);
+        button(
+            dc,
+            cfg,
+            QUICK_APPS,
+            button_name(QUICK_APPS, s.render_mode()),
+            0,
+            d,
+        );
     }
     if let Some(timer) = s.timer.get() {
         paint_timer(dc, w, h, d, timer, include_buttons);
@@ -818,10 +1057,93 @@ mod signal_tests {
         assert_eq!((b.ram, b.vram), (Some((4, 8)), Some((2, 12))));
     }
     #[test]
+    fn only_valid_network_snapshot_changes_dashboard_reading() {
+        let baseline = Reading::parse(&serde_json::json!({}));
+        for good in [
+            serde_json::json!({"network":{"kind":"ethernet","download_bps":0,"upload_bps":0}}),
+            serde_json::json!({"network":{"kind":"wifi","download_bps":125000000,"upload_bps":8400000}}),
+            serde_json::json!({"network":{"kind":"ethernet","download_bps":1_000_000_000_000u64,"upload_bps":1}}),
+        ] {
+            assert_ne!(Reading::parse(&good), baseline);
+        }
+        for bad in [
+            serde_json::json!({"network":null}),
+            serde_json::json!({"network":{"kind":"vpn","download_bps":0,"upload_bps":0}}),
+            serde_json::json!({"network":{"kind":"wifi","download_bps":-1,"upload_bps":0}}),
+            serde_json::json!({"network":{"kind":"wifi","download_bps":1.5,"upload_bps":0}}),
+            serde_json::json!({"network":{"kind":"ethernet","download_bps":"0","upload_bps":0}}),
+            serde_json::json!({"network":{"kind":"ethernet","download_bps":0,"upload_bps":1_000_000_000_001u64}}),
+            serde_json::json!({"network":{"kind":"ethernet","download_bps":0}}),
+        ] {
+            assert_eq!(Reading::parse(&bad), baseline);
+        }
+    }
+    #[test]
+    fn network_speed_units_use_decimal_tiers_and_only_real_zero() {
+        for (rate, num, unit) in [
+            (0, "0", "бит/с"),
+            (1, "1", "бит/с"),
+            (999, "999", "бит/с"),
+            (1000, "1", "Кбит/с"),
+            (1550, "1,6", "Кбит/с"),
+            (1450, "1,5", "Кбит/с"),
+            (8_400_000, "8,4", "Мбит/с"),
+            (125_000_000, "125", "Мбит/с"),
+            (1_500_000_000, "1,5", "Гбит/с"),
+            (MAX_NETWORK_BPS, "1000", "Гбит/с"),
+        ] {
+            assert_eq!(network_rate(rate), (num.into(), unit));
+        }
+        assert_eq!(network_spoken(None), "Скорость сети. Нет данных.");
+    }
+    #[test]
+    fn reopening_and_expiry_discard_prev_window_snapshot() {
+        let live = Live::new(false);
+        let before = Instant::now();
+        let new_session = before + Duration::from_secs(1);
+        live.begin_visible(new_session);
+        *live.result.lock().unwrap() = Some((before, Reading::demo()));
+        assert!(!live.refresh_reading(new_session));
+        assert!(live.value.get().network.is_none());
+        *live.result.lock().unwrap() = Some((new_session, Reading::demo()));
+        assert!(live.refresh_reading(new_session));
+        assert_eq!(live.value.get().network.unwrap().download_bps, 125_000_000);
+        // A current null sample clears old values immediately, even before the expiry timeout.
+        *live.result.lock().unwrap() = Some((new_session, Reading::default()));
+        assert!(live.refresh_reading(new_session));
+        assert!(live.value.get().network.is_none());
+        *live.result.lock().unwrap() = Some((new_session, Reading::demo()));
+        assert!(live.refresh_reading(new_session));
+        assert!(live.refresh_reading(new_session + Duration::from_secs(10)));
+        assert!(live.value.get().network.is_none());
+    }
+    #[test]
+    fn network_card_has_its_own_space_before_pairing() {
+        for (w, h, dpi) in [
+            (960, 734, 96),
+            (710, 488, 96),
+            (1000, 510, 192),
+            (1340, 680, 144),
+        ] {
+            let d = layout_dpi(dpi, w, h);
+            assert!(lower_y(h, d) >= px(d, 366));
+            for timer in [false, true] {
+                let (_, qr, controls) = geom(w, h, d, timer);
+                assert!(qr.top >= lower_y(h, d));
+                assert!(controls[1].top - px(d, 67) >= lower_y(h, d));
+            }
+        }
+    }
+    #[test]
     fn metrics_progress_bar_follows_temperature_without_unused_row() {
-        for (w, h, native) in [(960, 590, 96), (710, 488, 96), (1000, 510, 192), (1340, 680, 144)] {
+        for (w, h, native) in [
+            (960, 590, 96),
+            (710, 488, 96),
+            (1000, 510, 192),
+            (1340, 680, 144),
+        ] {
             let d = layout_dpi(native, w, h);
-            let y = lower_y(h, d);
+            let y = metric_y(h, d);
             let temperature_bottom = (px(d, 165) + px(d, 94)).min(y - px(d, 23));
             let progress_top = y - px(d, 20);
             let gap = progress_top - temperature_bottom;
@@ -830,11 +1152,20 @@ mod signal_tests {
     }
     #[test]
     fn quick_commands_have_a_separate_row_above_timer_and_footer() {
-        for (w, h, native) in [(960, 650, 96), (710, 488, 96), (1000, 510, 192), (1340, 680, 144)] {
+        for (w, h, native) in [
+            (960, 650, 96),
+            (710, 488, 96),
+            (1000, 510, 192),
+            (1340, 680, 144),
+        ] {
             let d = layout_dpi(native, w, h);
             for timer in [false, true] {
                 let (_, qr, controls) = geom(w, h, d, timer);
-                let boundary = if timer { timer_box(w, h, d).top } else { h - px(d, 35) };
+                let boundary = if timer {
+                    timer_box(w, h, d).top
+                } else {
+                    h - px(d, 35)
+                };
                 assert!(qr.bottom + px(d, 54) <= boundary);
                 assert!(controls[0].bottom + px(d, 50) <= boundary);
             }
@@ -933,7 +1264,7 @@ mod signal_tests {
     fn qr_modules_and_button_layout() {
         for d in [96, 120, 144, 192] {
             let w = px(d, 750);
-            let h = px(d, 500);
+            let h = px(d, 710);
             let q = qrbox(w, h, d, 77, false);
             assert!(q.step >= 1);
             let (_, region, bb) = geom(w, h, d, false);

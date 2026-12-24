@@ -400,7 +400,7 @@ fn layout_dpi(native: u32, w: i32, h: i32) -> u32 {
     }
     native
         .min((w as u32 * 96 / 710).max(64))
-        .min((h as u32 * 96 / 612).max(64))
+        .min((h as u32 * 96 / 696).max(64))
 }
 fn dpi(hwnd: HWND) -> u32 {
     unsafe {
@@ -513,8 +513,9 @@ unsafe fn update_accessible(hwnd: HWND, v: &Reading) {
         .and_then(|s| s.timer.get())
         .map_or_else(String::new, |t| format!(" {}.", t.label()));
     let quick = quick_caption(state.as_ref().and_then(|s| s.quick_count.get()));
+    let rate = network_spoken(v.network);
     let text = format!(
-        "{quick}. {network}. {}. ЦП {}, {}. ГП {}. ОЗУ {}. Видеопамять {}.{timer} {hint}",
+        "{quick}. {network}. {}. ЦП {}, {}. ГП {}. ОЗУ {}. Видеопамять {}. {rate}{timer} {hint}",
         v.text(),
         percent(v.cpu),
         temp(v.ct),
@@ -813,6 +814,12 @@ unsafe fn show_panel(hwnd: HWND, s: &State) {
         // A demo window is off the virtual desktop and never acquires the user's focus.
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     } else {
+        let reopening = s.live.closed.replace(false);
+        if reopening {
+            s.live.begin_visible(Instant::now());
+            update_accessible(hwnd, &s.live.value.get());
+            InvalidateRect(hwnd, null(), 0);
+        }
         ShowWindow(
             hwnd,
             if IsIconic(hwnd) != 0 {
@@ -833,11 +840,7 @@ unsafe fn show_panel(hwnd: HWND, s: &State) {
             );
         }
         SetForegroundWindow(hwnd);
-        if s.live.closed.replace(false) {
-            s.live.last.set(None);
-            s.live.received.set(None);
-            s.live.value.set(Reading::default());
-            update_accessible(hwnd, &s.live.value.get());
+        if reopening {
             s.live.tick(hwnd);
             SetTimer(hwnd, ANIM, s.live.next_tick_ms(), None);
         }
@@ -1071,7 +1074,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let area = work_area(hwnd);
             let d = GetDpiForWindow(hwnd).clamp(96, 120);
             m.ptMinTrackSize.x = px(d, 744).min(area.right - area.left);
-            m.ptMinTrackSize.y = px(d, 592).min(area.bottom - area.top);
+            m.ptMinTrackSize.y = px(d, 676).min(area.bottom - area.top);
             0
         }
         WM_COMMAND => {
@@ -1618,6 +1621,7 @@ unsafe fn gui_smoke(hwnd: HWND, s: &State) -> Result<(), String> {
     let name = String::from_utf16_lossy(&name[..ntext.max(0) as usize]);
     let hidden = a11y.contains("ОЗУ")
         && a11y.contains("46 °C")
+        && a11y.contains("Загрузка 125 Мбит/с, отдача 8,4 Мбит/с")
         && !a11y.contains("non-pairing")
         && s.mode.get() == Reveal::Hidden
         && s.invite.borrow().code.is_none()
@@ -1670,8 +1674,38 @@ unsafe fn gui_smoke(hwnd: HWND, s: &State) -> Result<(), String> {
     for _ in 0..16 {
         paint_frame(hwnd, dc, header, s);
     }
+    // Confirm null clears visible rates without touching the live invitation.
+    let card = network_box(r.right, r.bottom, dpi(hwnd));
+    let samples = || {
+        let mut pixels = Vec::new();
+        for row in (card.top..card.bottom).step_by(5) {
+            for col in (card.left..card.right).step_by(5) {
+                pixels.push(GetPixel(dc, col, row));
+            }
+        }
+        pixels
+    };
+    let valid_pixels = samples();
+    let demo = s.live.value.get();
+    s.live.value.set(Reading {
+        network: None,
+        ..demo
+    });
+    update_accessible(hwnd, &s.live.value.get());
+    paint_frame(hwnd, dc, header, s);
+    let no_rate = accessible_summary(summary).is_ok_and(|text| {
+        text.contains("Скорость сети. Нет данных.") && !text.contains("125 Мбит/с")
+    });
+    let cleared = valid_pixels != samples();
+    s.live.value.set(demo);
+    update_accessible(hwnd, &demo);
+    paint_frame(hwnd, dc, header, s);
     let gdi_after = GetGuiResources(GetCurrentProcess(), 0);
-    let header_ok = GetPixel(dc, x, y) == canary && gdi_after <= gdi_before + 2;
+    let header_ok = cleared
+        && no_rate
+        && valid_pixels == samples()
+        && GetPixel(dc, x, y) == canary
+        && gdi_after <= gdi_before + 2;
     SelectObject(dc, saved);
     DeleteObject(bmp);
     DeleteDC(dc);
@@ -1781,7 +1815,7 @@ fn run_mode(
         }
         let _class = Unregister(atom != 0, &class, instance);
         let d = GetDpiForSystem().max(96);
-        let mut wr = rect(0, 0, px(d, 960), px(d, 650));
+        let mut wr = rect(0, 0, px(d, 960), px(d, 734));
         let style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
         AdjustWindowRectExForDpi(&mut wr, style, 0, WS_EX_CONTROLPARENT, d);
         let available = work_area(null_mut());
@@ -2011,8 +2045,13 @@ pub fn self_test() -> Result<(), String> {
 /// literal; this function has no access to the server's credentials or real desktop pixels.
 pub fn preview(path: &std::path::Path) -> Result<(), String> {
     use std::io::Write;
-    const W: i32 = 960;
-    const H: i32 = 650;
+    let compact = std::env::var("PC_BUDDY_DEMO_COMPACT").as_deref() == Ok("yes");
+    let (w, h) = if compact {
+        (710i32, 488i32)
+    } else {
+        (960, 734)
+    };
+    let d = layout_dpi(if compact { 144 } else { 96 }, w, h);
     if !path
         .extension()
         .and_then(|e| e.to_str())
@@ -2060,6 +2099,24 @@ pub fn preview(path: &std::path::Path) -> Result<(), String> {
         notice: Cell::new("ДЕМО"),
         dpi: Cell::new(96),
     };
+    if let Ok(mode) = std::env::var("PC_BUDDY_DEMO_NETWORK") {
+        let mut demo = state.live.value.get();
+        demo.network = match mode.as_str() {
+            "none" => None,
+            "wifi-zero" => Some(NetworkReading {
+                kind: NetworkKind::Wifi,
+                download_bps: 0,
+                upload_bps: 0,
+            }),
+            "max" => Some(NetworkReading {
+                kind: NetworkKind::Ethernet,
+                download_bps: MAX_NETWORK_BPS,
+                upload_bps: 999_499_999,
+            }),
+            _ => demo.network,
+        };
+        state.live.value.set(demo);
+    }
     let bytes = unsafe {
         let dc = CreateCompatibleDC(null_mut());
         if dc.is_null() {
@@ -2067,8 +2124,8 @@ pub fn preview(path: &std::path::Path) -> Result<(), String> {
         }
         let mut info: BITMAPINFO = zeroed();
         info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-        info.bmiHeader.biWidth = W;
-        info.bmiHeader.biHeight = -H;
+        info.bmiHeader.biWidth = w;
+        info.bmiHeader.biHeight = -h;
         info.bmiHeader.biPlanes = 1;
         info.bmiHeader.biBitCount = 32;
         info.bmiHeader.biCompression = BI_RGB;
@@ -2082,16 +2139,17 @@ pub fn preview(path: &std::path::Path) -> Result<(), String> {
             return Err(last("CreateDIBSection"));
         }
         let prev = SelectObject(dc, bmp);
-        panel(dc, W, H, 96, &state, true, false);
-        if path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .is_some_and(|s| s.ends_with("-quick-dialog"))
+        panel(dc, w, h, d, &state, true, false);
+        if !compact
+            && path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.ends_with("-quick-dialog"))
         {
-            quick_dialog::preview(dc, W, H, &state);
+            quick_dialog::preview(dc, w, h, &state);
         }
         GdiFlush();
-        let pixels = std::slice::from_raw_parts(data.cast::<u8>(), (W * H * 4) as usize).to_vec();
+        let pixels = std::slice::from_raw_parts(data.cast::<u8>(), (w * h * 4) as usize).to_vec();
         SelectObject(dc, prev);
         DeleteObject(bmp);
         DeleteDC(dc);
@@ -2108,8 +2166,8 @@ pub fn preview(path: &std::path::Path) -> Result<(), String> {
     header.extend([0; 4]);
     header.extend(54u32.to_le_bytes());
     header.extend(40u32.to_le_bytes());
-    header.extend(W.to_le_bytes());
-    header.extend((-H).to_le_bytes());
+    header.extend(w.to_le_bytes());
+    header.extend((-h).to_le_bytes());
     header.extend(1u16.to_le_bytes());
     header.extend(32u16.to_le_bytes());
     header.extend(0u32.to_le_bytes());
