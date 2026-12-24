@@ -103,7 +103,7 @@ pub fn run() -> Result<String, String> {
   let req=|p:&'static str,body|send(addr,&id.cert,host,&id.token,p,body);
   check(send(addr,&id.cert,host,"","/api/status",None).await?.0==401,"missing token")?;
   check(send(addr,&id.cert,host,"deliberately-not-a-token","/api/status",None).await?.0==401,"invalid token")?;
-  let (s,v)=req("/api/status",None).await?;check(s==200&&v["pc_name"]=="PC Buddy QA"&&v["ram_total_bytes"].as_u64().unwrap_or(0)>0&&v["ram_used_bytes"].as_u64().unwrap_or(0)>0&&v["apps"].as_array().is_some_and(|x|x.is_empty()),"fixture status")?;
+  let (s,v)=req("/api/status",None).await?;check(s==200&&v["pc_name"]=="PC Buddy QA"&&v["ram_total_bytes"].as_u64().unwrap_or(0)>0&&v["ram_used_bytes"].as_u64().unwrap_or(0)>0&&v["apps"].as_array().is_some_and(|x|x.len()==3)&&v["capabilities"]["display_off"]==true&&v["capabilities"]["quick_launch"]==true,"fixture status")?;
   tokio::time::sleep(Duration::from_millis(2200)).await;let (s,v)=req("/api/status",None).await?;check(s==200&&v["cpu_percent"].as_f64().is_some_and(|p|(0.0..=100.0).contains(&p)),"cached fixture utilization")?;
   check(req("/api/unknown",None).await?.0==404,"unknown route")?;
   check(send(addr,&id.cert,host,"","/api/media/artwork",None).await?.0==401,"private artwork")?;
@@ -116,6 +116,15 @@ pub fn run() -> Result<String, String> {
   check(req("/api/volume",Some(json!({"muted":true}))).await?.0==200,"dry mute")?;
   check(req("/api/launch",Some(json!({"id":"not-allowed"}))).await?.0==400,"application allowlist")?;
   check(req("/api/launch",Some(json!({"id":"calculator"}))).await?.0==410,"retired legacy action")?;
+  let fixture="11111111111111111111111111111111";
+  check(req("/api/display/off",Some(json!({"monitor":1}))).await?.0==400,"display no arbitrary monitor")?;
+  check(req("/api/display/off",Some(json!([]))).await?.0==400,"display object only")?;
+  check(req("/api/display/off",Some(json!({}))).await?.0==200,"dry display")?;
+  check(req("/api/launch",Some(json!({"id":fixture,"args":["x"]}))).await?.0==400,"no app arguments")?;
+  check(req("/api/launch",Some(json!({"path":"x.exe"}))).await?.0==400,"no app paths")?;
+  check(req("/api/launch",Some(json!({"id":"99999999999999999999999999999999"}))).await?.0==404,"unknown app")?;
+  check(req("/api/launch",Some(json!({"id":fixture}))).await?.0==200,"dry launch")?;
+  check(req("/api/launch",Some(json!({"id":fixture}))).await?.0==429,"launch cooldown")?;
   for action in ["lock","shutdown","sleep","restart"]{let (s,v)=req("/api/action/prepare",Some(json!({"action":action}))).await?;check(s==200,"prepare")?;
    let c=v["challenge"].as_str().ok_or("missing challenge")?;check(c.len()==48&&v["expires_in"]==30,"challenge schema")?;
    let f=json!({"action":action,"challenge":c});
@@ -138,11 +147,13 @@ pub fn run() -> Result<String, String> {
   check(req("/api/action/confirm",Some(json!({"action":"sleep","delay_seconds":60,"challenge":v["challenge"]}))).await?.0==409,"timer not replaced")?;
   check(req("/api/timer/cancel",Some(json!({}))).await?.0==200,"timer cancelled")?;
   let (_,v)=req("/api/status",None).await?; check(v.get("power_timer").is_some_and(Value::is_null),"fresh cancellation")?;
+  check(send(addr,&id.cert,host,"","/api/launch",Some(json!({"id":fixture}))).await?.0==401,"launch auth")?;
+  check(send(addr,&id.cert,host,"","/api/display/off",Some(json!({}))).await?.0==401,"display auth")?;
   let _=stop.send(());task.await.map_err(|_|"test worker")??;
   let sock=TcpListener::bind((host,0)).map_err(|_|"test bind")?;let read_addr=sock.local_addr().map_err(|_|"test address")?;
   let (stop,rx)=tokio::sync::oneshot::channel();let task=tokio::spawn(server::serve(sock,server::Origin::TestLoop,server::tls(&id)?,api::Api::new(&id.token,api::Mode::ReadOnlyMetrics),rx));
   check(send(read_addr,&id.cert,host,&id.token,"/api/media/artwork",None).await?.0==403,"metrics mode has no artwork")?;
-  for (p,body) in [("/api/media",json!({"action":"next"})),("/api/action/prepare",json!({"action":"sleep"})),("/api/action/confirm",json!({"action":"restart","challenge":"x"})),("/api/timer/cancel",json!({}))]{
+  for (p,body) in [("/api/display/off",json!({})),("/api/launch",json!({"id":fixture})),("/api/media",json!({"action":"next"})),("/api/action/prepare",json!({"action":"sleep"})),("/api/action/confirm",json!({"action":"restart","challenge":"x"})),("/api/timer/cancel",json!({}))]{
       check(send(read_addr,&id.cert,host,&id.token,p,Some(body)).await?.0==403,"read-only cannot control")?;
   }
   let _=stop.send(());task.await.map_err(|_|"read-only test worker")??;

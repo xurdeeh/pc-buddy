@@ -65,6 +65,7 @@ pub struct Api {
     status: Mutex<Option<(Instant, Value)>>,
     media: crate::now_playing::Cache,
     sampling: Mutex<()>,
+    launch_time: Mutex<Option<Instant>>,
     verifying: Arc<tokio::sync::Semaphore>,
     home: Option<(crate::lan::Lan, i64, i64)>,
     active: std::sync::atomic::AtomicBool,
@@ -94,6 +95,7 @@ impl Api {
             verifying: Arc::new(tokio::sync::Semaphore::new(1)),
             media: Default::default(),
             sampling: Mutex::new(()),
+            launch_time: Mutex::new(None),
             active: true.into(),
             token: token.to_owned(),
             mode,
@@ -189,7 +191,13 @@ impl Api {
             if yes {
                 v["now_playing"] = self.music(true).map_or(Value::Null, |t| t.status());
             }
-            v["capabilities"] = json!({"media":yes,"sleep":yes,"restart":yes,"power_timer":yes});
+            let apps = match (self.mode, self.live()) {
+                (Mode::DryRun, true) => Some(crate::quick_apps::fixture()),
+                (Mode::Real, true) => crate::quick_apps::list_local().ok(),
+                _ => None,
+            };
+            v["capabilities"] = json!({"media":yes,"sleep":yes,"restart":yes,"power_timer":yes,"display_off":yes&&self.live(),"quick_launch":apps.is_some()});
+            v["apps"] = json!(apps.unwrap_or_default());
             v["power_timer"] = json!(self.timer.view());
         }
         v
@@ -360,6 +368,9 @@ static ACTION_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1
 enum ActionError {
     Busy,
     TimerActive,
+    UnknownApp,
+    AppChanged,
+    LaunchCooldown,
     Unconfirmed,
     Failed,
 }
@@ -394,6 +405,19 @@ where
     F: FnOnce() -> Result<(), String> + Send + 'static,
     V: FnOnce() -> bool + Send + 'static,
 {
+    action_cancellable(permit, api, deadline, validate, move |_| f()).await
+}
+async fn action_cancellable<F, V>(
+    permit: tokio::sync::SemaphorePermit<'static>,
+    api: Arc<Api>,
+    deadline: Instant,
+    validate: V,
+    f: F,
+) -> Result<(), ActionError>
+where
+    F: FnOnce(&dyn Fn() -> bool) -> Result<(), String> + Send + 'static,
+    V: FnOnce() -> bool + Send + 'static,
+{
     if Instant::now() >= deadline || !api.live() {
         return Err(ActionError::Unconfirmed);
     }
@@ -410,8 +434,12 @@ where
             {
                 return;
             }
-            let result = f().map_err(|e| match e.as_str() {
+            let still_live = || !tx.is_closed() && api.live() && Instant::now() < deadline;
+            let result = f(&still_live).map_err(|e| match e.as_str() {
                 "timer_active" => ActionError::TimerActive,
+                "unknown_app" => ActionError::UnknownApp,
+                "app_changed" => ActionError::AppChanged,
+                "launch_cooldown" => ActionError::LaunchCooldown,
                 "action_unconfirmed" => ActionError::Unconfirmed,
                 _ => ActionError::Failed,
             });
@@ -428,6 +456,9 @@ fn action_reply(result: Result<(), ActionError>, code: &'static str) -> Resp {
     match result {
         Ok(()) => success(),
         Err(ActionError::TimerActive) => error(409, "timer_active"),
+        Err(ActionError::UnknownApp) => error(404, "unknown_app"),
+        Err(ActionError::AppChanged) => error(409, "app_changed"),
+        Err(ActionError::LaunchCooldown) => error(429, "launch_cooldown"),
         Err(ActionError::Busy) => error(503, "control_busy"),
         Err(ActionError::Unconfirmed) => error(503, "action_unconfirmed"),
         Err(ActionError::Failed) => error(503, code),
@@ -535,6 +566,7 @@ async fn dispatch(api: Arc<Api>, ip: IpAddr, r: Request<Incoming>, deadline: Ins
         path,
         "/api/volume"
             | "/api/launch"
+            | "/api/display/off"
             | "/api/action/prepare"
             | "/api/action/confirm"
             | "/api/media"
@@ -624,13 +656,64 @@ async fn dispatch(api: Arc<Api>, ip: IpAddr, r: Request<Incoming>, deadline: Ins
             action_reply(outcome, "audio_unavailable")
         }
         "/api/launch" => {
-            let Ok(v) = serde_json::from_slice::<Launch>(&body) else {
+            let Some(v) = json_object::<Launch>(&body) else {
                 return error(400, "invalid_app");
             };
-            if !matches!(v.id.as_str(), "calculator" | "notepad") {
+            if matches!(v.id.as_str(), "calculator" | "notepad") {
+                return error(410, "feature_removed");
+            }
+            if !crate::quick_apps::valid_id(&v.id) {
                 return error(400, "invalid_app");
             }
-            error(410, "feature_removed")
+            let serving = api.clone();
+            let verify = api.clone();
+            let Ok(permit) = ACTION_GATE.try_acquire() else {
+                return action_reply(Err(ActionError::Busy), "launch_unavailable");
+            };
+            action_reply(
+                action_cancellable(
+                    permit,
+                    api,
+                    deadline,
+                    move || verify.valid_origin(),
+                    move |alive| {
+                        let dry = serving.mode == Mode::DryRun;
+                        crate::quick_apps::launch(
+                            &v.id,
+                            deadline,
+                            dry,
+                            alive,
+                            || serving.valid_origin(),
+                            || {
+                                let mut last = serving
+                                    .launch_time
+                                    .lock()
+                                    .map_err(|_| "launch_unavailable")?;
+                                if last.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+                                    return Err("launch_cooldown".into());
+                                }
+                                *last = Some(Instant::now());
+                                Ok(())
+                            },
+                        )
+                    },
+                )
+                .await,
+                "launch_unavailable",
+            )
+        }
+        "/api/display/off" => {
+            if json_object::<Empty>(&body).is_none() {
+                return error(400, "invalid_action");
+            }
+            let dry = api.mode == Mode::DryRun;
+            action_reply(
+                action(api, deadline, move || {
+                    crate::pc::display_off_before(dry, deadline)
+                })
+                .await,
+                "display_unavailable",
+            )
         }
         "/api/action/prepare" => {
             let Some(v) = json_object::<Prepare>(&body) else {
@@ -817,7 +900,7 @@ mod controls127_status_tests {
         let s = api.metrics();
         assert_eq!(
             s["capabilities"],
-            json!({"media":true,"sleep":true,"restart":true,"power_timer":true})
+            json!({"media":true,"sleep":true,"restart":true,"power_timer":true,"quick_launch":true,"display_off":true})
         );
         assert_eq!(s.get("power_timer"), Some(&Value::Null));
         assert!(s.get("cpu_fan_rpm").is_none());
@@ -911,5 +994,23 @@ mod music_protocol {
         );
         assert!(v["now_playing"].get("artwork_base64").is_none());
         assert_eq!(v["capabilities"]["media"], true);
+    }
+}
+#[cfg(test)]
+mod controls129_tests {
+    use super::*;
+    #[test]
+    fn dry_status_exposes_only_fixed_public_app_fields() {
+        let v = Api::new("fixture", Mode::DryRun).metrics();
+        assert_eq!(v["capabilities"]["quick_launch"], true);
+        assert_eq!(v["capabilities"]["display_off"], true);
+        let apps = v["apps"].as_array().unwrap();
+        assert_eq!(apps.len(), 3);
+        assert_eq!(
+            apps[0],
+            json!({"id":"11111111111111111111111111111111","name":"Chrome","icon":"browser"})
+        );
+        assert_eq!(apps[1]["icon"], "game");
+        assert_eq!(apps[2]["icon"], "music");
     }
 }

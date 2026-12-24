@@ -16,6 +16,54 @@ type H = *mut c_void;
 type Hr = i32;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// Request monitor power-down on our own GUI thread (all displays in this session).
+/// Never broadcast: a broadcast timeout applies separately to every recipient.
+pub fn display_off_before(dry: bool, deadline: Instant) -> Result<(), String> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, GetWindowThreadProcessId, SendMessageTimeoutW, SC_MONITORPOWER,
+        SMTO_ABORTIFHUNG, SMTO_BLOCK, SMTO_ERRORONEXIT, WM_SYSCOMMAND,
+    };
+    if deadline <= Instant::now() {
+        return Err("action_unconfirmed".into());
+    }
+    if dry {
+        return Ok(());
+    }
+    crate::instance::require_standard_token()?;
+    let class: Vec<u16> = "PocketPCRemote.Pair.v1".encode_utf16().chain([0]).collect();
+    unsafe {
+        let hwnd = FindWindowW(class.as_ptr(), std::ptr::null());
+        let mut pid = 0;
+        if hwnd.is_null()
+            || GetWindowThreadProcessId(hwnd, &mut pid) == 0
+            || pid != std::process::id()
+        {
+            return Err("display_unavailable".into());
+        }
+        let ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .min(500) as u32;
+        if ms == 0 {
+            return Err("action_unconfirmed".into());
+        }
+        let mut result = 0;
+        if SendMessageTimeoutW(
+            hwnd,
+            WM_SYSCOMMAND,
+            SC_MONITORPOWER as usize,
+            2,
+            SMTO_BLOCK | SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT,
+            ms,
+            &mut result,
+        ) == 0
+        {
+            return Err("action_unconfirmed".into());
+        }
+    }
+    Ok(())
+}
+
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
 struct FileTime {

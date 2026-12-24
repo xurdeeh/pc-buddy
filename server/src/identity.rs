@@ -158,7 +158,7 @@ fn parse(b: &[u8]) -> Result<(Identity, Ipv4Addr), String> {
         r.ip,
     ))
 }
-fn dpapi(input: &[u8], protect: bool) -> Result<Vec<u8>, String> {
+pub(crate) fn dpapi(input: &[u8], protect: bool) -> Result<Vec<u8>, String> {
     if input.is_empty() || input.len() > MAX_FILE {
         return Err(bad());
     }
@@ -221,7 +221,7 @@ fn dpapi(input: &[u8], protect: bool) -> Result<Vec<u8>, String> {
 fn wide(p: &Path) -> Vec<u16> {
     p.as_os_str().encode_wide().chain([0]).collect()
 }
-fn persist(dir: &Path, file: &Path, plain: &[u8], replace: bool) -> Result<(), String> {
+pub(crate) fn persist(dir: &Path, file: &Path, plain: &[u8], replace: bool) -> Result<(), String> {
     let bytes = dpapi(plain, true)?;
     let tmp = dir.join(format!("pairing-{}.tmp", hex(&random::<12>()?)));
     let mut output = OpenOptions::new()
@@ -317,7 +317,7 @@ fn check_pinned_scope(
     Ok(scope_exists)
 }
 // Keep network preference writes serialized with home pin/identity migration.
-fn check_directory(dir: &Path) -> Result<bool, String> {
+pub(crate) fn check_directory(dir: &Path) -> Result<bool, String> {
     use std::os::windows::fs::MetadataExt;
     match fs::symlink_metadata(dir) {
         Ok(m) if m.is_dir() && m.file_attributes() & 0x400 == 0 => Ok(true),
@@ -325,7 +325,7 @@ fn check_directory(dir: &Path) -> Result<bool, String> {
         _ => Err("Папка профиля недоступна или является перенаправлением.".into()),
     }
 }
-fn profile_lock(dir: &Path) -> Result<fs::File, String> {
+pub(crate) fn profile_lock(dir: &Path) -> Result<fs::File, String> {
     fs::create_dir_all(dir).map_err(|_| "Не удалось создать папку профиля.")?;
     if !check_directory(dir)? {
         return Err("Не найдена папка профиля.".into());
@@ -566,7 +566,7 @@ fn load_scoped(
 fn load_at(dir: &Path, ip: Ipv4Addr, rotate: bool) -> Result<Identity, String> {
     load_scoped(dir, ip, rotate, None, NetworkAccess::Private, now()).map(|p| p.id)
 }
-fn local_dir() -> Result<PathBuf, String> {
+pub(crate) fn local_dir() -> Result<PathBuf, String> {
     env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())

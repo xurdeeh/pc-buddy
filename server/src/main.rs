@@ -7,6 +7,7 @@ mod lan;
 mod now_playing;
 mod pair_ui;
 mod pc;
+pub mod quick_apps;
 mod release;
 mod runtime_location;
 mod server;
