@@ -74,6 +74,9 @@ class Controls127ScreenTest {
             val card=nodes(root).filterIsInstance<NowPlayingCard>().single()
             await{nodes(card).filterIsInstance<android.widget.ImageView>().any{(it.drawable as? android.graphics.drawable.BitmapDrawable)?.bitmap?.width==128}}
             export("128-music-playing.png")
+            j.put("network",JSONObject("""{"kind":"ethernet","download_bps":125000000,"upload_bps":8400000}"""))
+            invoke(a,"update",JSONObject::class.java to j);export("130-network-music.png")
+            j.remove("network");invoke(a,"update",JSONObject::class.java to j)
             assertTrue(find(root,"Приостановить").measuredHeight>=96)
             track.put("state","paused");invoke(a,"update",JSONObject::class.java to j);export("128-music-paused.png")
             assertTrue(find(root,"Воспроизвести").isEnabled)

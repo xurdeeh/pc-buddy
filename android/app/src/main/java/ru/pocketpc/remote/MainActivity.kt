@@ -69,7 +69,7 @@ class MainActivity:Activity() {
     internal var persistWake:(String)->Unit = {vault.save(it)}
     // Replaced only in the native UI test so tapping the real button sends no datagram.
     internal var wakeTransport:(android.content.Context,Pairing)->Unit = ::sendWake
-    private lateinit var wakeCard:LinearLayout; private lateinit var wakeButton:Button
+    private lateinit var wakeCard:LinearLayout; private lateinit var wakeButton:ImageButton
     private lateinit var wakeHint:TextView; private lateinit var wakeSettings:Button
     private fun now()=android.os.SystemClock.elapsedRealtime()
     private lateinit var page:LinearLayout; private lateinit var title:TextView; private lateinit var badge:TextView
@@ -78,6 +78,7 @@ class MainActivity:Activity() {
     private lateinit var volume:SeekBar; private lateinit var volLabel:TextView; private lateinit var mute:Button
     private lateinit var lock:Button; private lateinit var shutdown:Button
     private val covers=ArtworkLoader { bitmap->if(::controls.isInitialized)controls.showCover(bitmap) }
+    private lateinit var networkCard:NetworkCard
     private lateinit var controls:DashboardControls; private var sampledAt=0L
     private val fields=HashMap<String,TextView>()
     private var confirmDialog:AlertDialog?=null; private var scanned:String?=null
@@ -109,7 +110,7 @@ class MainActivity:Activity() {
         checkPublic(false)
         if(api!=null){offline("Подключаемся к компьютеру…",false);poll()}else{if(::connButton.isInitialized)connButton.isEnabled=true;restorePair()}
     }
-    override fun onPause(){active=false;covers.clear();epoch++;installPermissionDialog?.dismiss();installPermissionDialog=null;finishInstallAttempt(installAttempt);busy=false;dragging=false;pollPending=false;handler.removeCallbacks(poller);confirmDialog?.dismiss();confirmDialog=null;if(::controls.isInitialized)controls.pause();super.onPause()}
+    override fun onPause(){active=false;covers.clear();epoch++;installPermissionDialog?.dismiss();installPermissionDialog=null;finishInstallAttempt(installAttempt);busy=false;dragging=false;pollPending=false;handler.removeCallbacks(poller);confirmDialog?.dismiss();confirmDialog=null;if(::controls.isInitialized)controls.pause();if(::networkCard.isInitialized)networkCard.pause();super.onPause()}
     override fun onPostResume(){super.onPostResume();scanned?.let{scanned=null;connect(it)}}
     override fun onDestroy(){covers.close();observedPrefs?.unregisterOnSharedPreferenceChangeListener(offerListener);worker.shutdownNow();updateWorker.shutdownNow();super.onDestroy()}
     private fun d(n:Int)=(n*resources.displayMetrics.density+0.5f).toInt()
@@ -230,17 +231,43 @@ class MainActivity:Activity() {
         val capsule=row().apply{setPadding(d(12),d(4),d(12),d(4));background=Signal.surface(context,28f,Color.rgb(11,12,22),true)}
         face=SignalFace(this);capsule.addView(face,LinearLayout.LayoutParams(d(64),d(40)));gap(capsule,10)
         val separator=View(this).apply{setBackgroundColor(line)};capsule.addView(separator,LinearLayout.LayoutParams(d(1),d(22)));gap(capsule,10)
-        emotion=text("Подключаемся",15,fg,true);weighted(capsule,emotion)
-        dot=text("●",11,Signal.green);capsule.addView(dot);gap(capsule,5)
-        badge=text("В сети",12,muted);badge.accessibilityLiveRegion=View.ACCESSIBILITY_LIVE_REGION_POLITE;capsule.addView(badge);page.addView(capsule)
+        emotion=text("Подключаемся",15,fg,true)
+        dot=text("●",11,muted)
+        badge=text("Подключение",12,muted);badge.accessibilityLiveRegion=View.ACCESSIBILITY_LIVE_REGION_POLITE
+        val cfg=resources.configuration
+        // At high text scales the previous three-column row left only a few letters for the
+        // emotion. Keep the face and readable labels, without pushing wake out of the viewport.
+        if(cfg.screenWidthDp / cfg.fontScale < 280f){
+            val words=column();words.addView(emotion,LinearLayout.LayoutParams(-1,-2))
+            val connection=row();connection.addView(dot);gap(connection,5);weighted(connection,badge)
+            words.addView(connection,LinearLayout.LayoutParams(-1,-2).apply{topMargin=d(3)})
+            weighted(capsule,words)
+        }else{
+            weighted(capsule,emotion);capsule.addView(dot);gap(capsule,5);capsule.addView(badge)
+        }
+        page.addView(capsule)
         status=text("",13,muted);status.accessibilityLiveRegion=View.ACCESSIBILITY_LIVE_REGION_POLITE;status.setPadding(0,d(9),0,d(4));page.addView(status)
-        retryTop=button("Повторить подключение"){handler.removeCallbacks(poller);poll()};page.addView(retryTop);retryTop.visibility=View.GONE
-        wakeCard=card();wakeCard.addView(eyebrow("WAKE-ON-LAN"));space(wakeCard,6)
-        wakeHint=text("",14,muted);wakeCard.addView(wakeHint);space(wakeCard,12)
-        wakeButton=button("Включить ПК",true){if(currentPair?.wakeMac==null)configureWake() else wake()}
-        wakeCard.addView(wakeButton);val wakeLayout=wakeCard.layoutParams as LinearLayout.LayoutParams;wakeLayout.topMargin=d(12);wakeCard.layoutParams=wakeLayout
+        // One explicit, accessible wake action alongside manual retry, never below a long help card.
+        wakeCard=row()
+        wakeButton=ImageButton(this).apply{
+            setImageResource(R.drawable.ic_wake_power);imageTintList=ColorStateList(
+                arrayOf(intArrayOf(-android.R.attr.state_enabled),intArrayOf()),intArrayOf(muted,accent))
+            background=android.graphics.drawable.RippleDrawable(ColorStateList.valueOf(0x446A57AF),
+                Signal.surface(context,14f,Color.rgb(32,23,52),true),null)
+            scaleType=ImageView.ScaleType.CENTER
+            setPadding(d(8),d(8),d(8),d(8));minimumWidth=d(48);minimumHeight=d(48)
+            setOnClickListener{if(currentPair?.wakeMac==null)configureWake() else wake()}
+        }
+        wakeCard.addView(wakeButton,LinearLayout.LayoutParams(d(48),d(48)))
+        retryTop=button("Повторить подключение"){handler.removeCallbacks(poller);poll()}
+        wakeCard.addView(retryTop,LinearLayout.LayoutParams(0,-2,1f).apply{marginStart=d(8)})
+        retryTop.visibility=View.GONE
+        page.addView(wakeCard,LinearLayout.LayoutParams(-1,-2))
+        wakeHint=text("",12,muted)
+        page.addView(wakeHint,LinearLayout.LayoutParams(-1,-2).apply{topMargin=d(10)})
         space(page,18);metricRow("ЦП","cpu","ГП","gpu")
         space(page,9);metricRow("ОЗУ","ram","VRAM","vram")
+        networkCard=NetworkCard(this);page.addView(networkCard,LinearLayout.LayoutParams(-1,-2).apply{topMargin=d(9)})
         space(page,20);page.addView(View(this).apply{setBackgroundColor(line)},LinearLayout.LayoutParams(-1,d(1)));space(page,16)
         val sound=column();page.addView(sound);val vr=row();weighted(vr,text("Громкость",17,fg,true));volLabel=text("—",17,accent,true);vr.addView(volLabel);sound.addView(vr)
         volume=SeekBar(this).apply{max=100;contentDescription="Громкость ПК";progressTintList=ColorStateList.valueOf(Signal.purple);progressBackgroundTintList=ColorStateList.valueOf(line);thumbTintList=ColorStateList.valueOf(accent)
@@ -316,13 +343,18 @@ class MainActivity:Activity() {
         val media=NowPlaying.from(visibleStatus)
         controls.render(visibleStatus,sampledAt,yes && active,media)
         covers.select(api,media?.artworkId,epoch,pairGeneration)
-        wakeCard.visibility=if(connected)View.GONE else View.VISIBLE
+        networkCard.render(visibleStatus,sampledAt)
+        val showWake=!connected && currentPair!=null
+        wakeButton.visibility=if(showWake)View.VISIBLE else View.GONE
+        wakeHint.visibility=wakeButton.visibility
+        wakeCard.visibility=if(!connected && (showWake || retryTop.visibility==View.VISIBLE))View.VISIBLE else View.GONE
         val hasMac=currentPair?.wakeMac!=null
         wakeHint.text=when{wakingUntil>now()->"Сигнал отправлен. Ждём, пока загрузятся Windows и программа пульта."
             hasMac->"Отправляй сигнал только в своём домашнем Wi-Fi: у другой сети может быть такая же подсеть."
             else->"Для включения нужен MAC-адрес Ethernet на ПК. Его также можно получить при подключении к обновлённой программе Windows."}
-        wakeButton.text=if(!hasMac)"Указать MAC-адрес" else if(wakingUntil>now())"Отправить ещё раз" else "Включить ПК"
-        wakeButton.isEnabled=currentPair!=null&&!busy&&nextWake<=now()
+        val wakeLabel=if(!hasMac)"Указать MAC-адрес" else if(wakingUntil>now())"Отправить ещё раз" else "Включить ПК"
+        if(wakeButton.contentDescription!=wakeLabel){wakeButton.contentDescription=wakeLabel;wakeButton.tooltipText=wakeLabel}
+        wakeButton.isEnabled=showWake&&!busy&&nextWake<=now()
         wakeSettings.visibility=if(currentPair!=null && (!connected || !hasMac || currentPair?.wakeManual==true))View.VISIBLE else View.GONE
         wakeSettings.text=if(hasMac)"Изменить MAC-адрес для включения" else "Указать MAC-адрес для включения"
         wakeSettings.isEnabled=currentPair!=null&&!busy

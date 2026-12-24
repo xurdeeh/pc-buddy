@@ -1,0 +1,5 @@
+<resources>
+    <string name="network_speed">Скорость сети</string>
+    <string name="network_download">Загрузка</string>
+    <string name="network_upload">Отдача</string>
+</resources>

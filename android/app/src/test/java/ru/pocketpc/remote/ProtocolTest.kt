@@ -174,6 +174,32 @@ class ProtocolTest {
         code=503;response="""{"error":"action_unconfirmed"}"""
         assertEquals("action_unconfirmed",assertThrows(HttpFailure::class.java){api.launchApp(id)}.reason);assertEquals(7,calls.size)
     }
+    @Test fun v130NetworkRatesAreStrictOptionalAndBounded(){
+        val obj=JSONObject("""{"network":{"kind":"ethernet","download_bps":125000000,"upload_bps":8400000}}""")
+        assertEquals(NetworkReading("ethernet",125000000,8400000),NetworkReading.from(obj))
+        val data=obj.getJSONObject("network")
+        data.put("kind","wifi").put("download_bps",0).put("upload_bps",1_000_000_000_000L)
+        assertEquals(NetworkReading("wifi",0,1_000_000_000_000L),NetworkReading.from(obj))
+        for(bad in listOf<Any>(-1,1_000_000_000_001L,1.2,0.0,"42",true,JSONObject.NULL,java.math.BigInteger("100000000000000000000000000000000"))){
+            data.put("download_bps",bad);assertNull(NetworkReading.from(obj))
+        }
+        data.put("download_bps",3)
+        for(bad in listOf<Any>("unknown","ETHERNET",3,true,JSONObject.NULL)){
+            data.put("kind",bad);assertNull(NetworkReading.from(obj))
+        }
+        data.put("kind","wifi");data.remove("upload_bps");assertNull(NetworkReading.from(obj))
+        obj.put("network",JSONObject.NULL);assertNull(NetworkReading.from(obj))
+        obj.remove("network");assertNull(NetworkReading.from(obj));assertNull(NetworkReading.from(null))
+    }
+    @Test fun v130DecimalBitRateFormattingMatchesBothPlatforms(){
+        val pairs=mapOf(0L to "0 бит/с", 1L to "1 бит/с",999L to "999 бит/с",1000L to "1 Кбит/с",
+            1001L to "1 Кбит/с",1450L to "1,5 Кбит/с",1_000_000L to "1 Мбит/с",
+            8_400_000L to "8,4 Мбит/с",125_000_000L to "125 Мбит/с",1_000_000_000L to "1 Гбит/с",
+            1_000_000_000_000L to "1000 Гбит/с")
+        for((raw,expected)in pairs)assertEquals(raw.toString(),expected,RateLabel.format(raw).text)
+        assertThrows(IllegalArgumentException::class.java){RateLabel.format(-1)}
+        assertThrows(IllegalArgumentException::class.java){RateLabel.format(Long.MAX_VALUE)}
+    }
     @Test fun optionalLoopbackDryRunBackend(){
         val exe=System.getenv("POCKET_DRYRUN_EXE");assumeTrue(!exe.isNullOrBlank())
         val proc=ProcessBuilder(exe!!,"--integration-dry-run").start()
@@ -208,7 +234,7 @@ class ProtocolTest {
             if(expectedVersion!=null){
                 assertTrue("Use the loopback-only dry run",loop);assertEquals("PC Buddy QA",j.getString("pc_name"))
                 assertEquals(expectedVersion,j.getString("server_version"))
-                if(expectedVersion in setOf("1.2.8","1.2.9")) {
+                if(expectedVersion in setOf("1.2.8","1.2.9","1.3.0")) {
                     assertFalse("CPU fan must be absent",j.has("cpu_fan_rpm"))
                     assertFalse("GPU fan must be absent",j.has("gpu_fan_rpm"))
                     assertTrue("CPU temperature key remains",j.has("cpu_temp_c"))
@@ -220,7 +246,7 @@ class ProtocolTest {
                     val unauth=RemoteApi(Pairing.parse(code(p.origin,sha=p.pin,token=if(p.token=="0".repeat(64))"1".repeat(64) else "0".repeat(64))),open)
                     assertEquals(401,assertThrows(HttpFailure::class.java){unauth.artwork(digest)}.status)
                 }
-                if(expectedVersion=="1.2.9"){
+                if(expectedVersion in setOf("1.2.9","1.3.0")){
                     assertTrue(ControlStatus.supports(j,"display_off"));assertTrue(ControlStatus.supports(j,"quick_launch"))
                     val id=QuickApps.from(j).first().id
                     val unauth=RemoteApi(Pairing.parse(code(p.origin,sha=p.pin,token=if(p.token=="0".repeat(64))"1".repeat(64) else "0".repeat(64))),open)
@@ -241,6 +267,7 @@ class ProtocolTest {
                     assertEquals(400,reject("/api/launch",JSONObject().put("id",id).put("extra",1).toString()))
                     assertTrue(api.displayOff().getBoolean("ok"));assertTrue(api.launchApp(id).getBoolean("ok"))
                 }
+                if(expectedVersion=="1.3.0")assertEquals(NetworkReading("ethernet",125_000_000,8_400_000),NetworkReading.from(j))
                 for(cap in listOf("media","sleep","restart","power_timer"))assertTrue(cap,ControlStatus.supports(j,cap))
             }
             if(loop && j.optString("pc_name")=="PC Buddy QA" && ControlStatus.supports(j,"power_timer")){
