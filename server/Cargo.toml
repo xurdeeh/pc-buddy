@@ -1,6 +1,6 @@
 [package]
 name = "pocket-pc-remote"
-version = "1.2.9"
+version = "1.3.0"
 edition = "2021"
 publish = false
 default-run = "pocket-pc-remote"
