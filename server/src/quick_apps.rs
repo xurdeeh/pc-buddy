@@ -329,7 +329,14 @@ fn digest(f: &mut File, deadline: Instant) -> Result<String, String> {
 }
 fn insert(rows: &mut Vec<Entry>, entry: Entry) -> Result<(), String> {
     if let Some(old) = rows.iter_mut().find(|e| same(&e.path, &entry.path)) {
-        old.digest = entry.digest;
+        // Reapproving replaced bytes must invalidate the old phone-side ID.
+        // An identical image keeps its existing ID (no duplicate/tile churn).
+        if old.digest != entry.digest {
+            if old.id == entry.id {
+                return Err(BAD.into());
+            }
+            *old = entry;
+        }
         return Ok(());
     }
     if rows.len() >= MAX {
@@ -565,6 +572,12 @@ mod tests {
         };
         edit_at(&dir, |v| insert(v, row.clone())).unwrap();
         assert_eq!(select(&read(&dir).unwrap(), &row.id).unwrap(), row);
+        let same_bytes = Entry {
+            id: "b".repeat(32),
+            ..row.clone()
+        };
+        let rows = edit_at(&dir, |v| insert(v, same_bytes)).unwrap();
+        assert_eq!(rows, vec![row.clone()]);
         let updated = Entry {
             id: "c".repeat(32),
             digest: "2".repeat(64),
@@ -573,13 +586,24 @@ mod tests {
         let rows = edit_at(&dir, |v| insert(v, updated.clone())).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].digest, updated.digest);
-        assert_eq!(rows[0].id, row.id);
+        assert_eq!(rows[0].id, updated.id);
+        assert!(select(&read(&dir).unwrap(), &row.id).is_err());
         edit_at(&dir, |v| {
             v.clear();
             Ok(())
         })
         .unwrap();
         assert!(select(&read(&dir).unwrap(), &row.id).is_err());
+        assert!(select(&read(&dir).unwrap(), &updated.id).is_err());
+        let readded = Entry {
+            id: "d".repeat(32),
+            ..updated.clone()
+        };
+        edit_at(&dir, |v| insert(v, readded.clone())).unwrap();
+        let latest = read(&dir).unwrap();
+        assert_eq!(latest, vec![readded]);
+        assert!(select(&latest, &updated.id).is_err());
+        assert!(select(&latest, &row.id).is_err());
         fs::write(dir.join(NAME), b"invalid").unwrap();
         assert!(read(&dir).is_err());
         fs::remove_file(dir.join(NAME)).unwrap();
