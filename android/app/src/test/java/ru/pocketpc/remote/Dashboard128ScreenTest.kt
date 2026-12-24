@@ -68,6 +68,24 @@ class Dashboard128ScreenTest {
             }
         }
     }
+    @Test fun expandedMenuOffersOneFullWidthForgetActionWithoutManualRefresh(){
+        val paired=pair()
+        dashboard(paired){a->
+            val extra=field("extra").get(a) as ViewGroup
+            val root=a.findViewById<View>(android.R.id.content)
+            root.measure(View.MeasureSpec.makeMeasureSpec(786,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(1700,View.MeasureSpec.EXACTLY))
+            root.layout(0,0,root.measuredWidth,root.measuredHeight)
+            val buttons=nodes(extra).filterIsInstance<Button>().filter{it.isShown}
+            assertFalse("The connected dashboard is already refreshed automatically",buttons.any{it.text=="Обновить данные"})
+            val forget=buttons.single{it.text=="Забыть ПК"}
+            val check=buttons.single{it.text=="Проверить обновления приложения"}
+            assertTrue(check.width>0);assertEquals(check.width,forget.width)
+            assertTrue(forget.performClick())
+            val dialog=ShadowDialog.getLatestDialog() as AlertDialog;assertTrue(dialog.isShowing)
+            dialog.getButton(AlertDialog.BUTTON_NEGATIVE).performClick()
+            await{!dialog.isShowing};assertEquals(paired,field("currentPair").get(a))
+        }
+    }
     @Test fun autoWakeDoesNotClutterConnectedMenuOrLeaveDoubleSpacing(){
         val p=pair();dashboard(p.withWake(mac,"192.168.10.255")){a->
             status(a);val extra=field("extra").get(a) as ViewGroup;val wake=field("wakeSettings").get(a) as Button

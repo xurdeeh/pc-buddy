@@ -74,7 +74,7 @@ class MainActivity:Activity() {
     private fun now()=android.os.SystemClock.elapsedRealtime()
     private lateinit var page:LinearLayout; private lateinit var title:TextView; private lateinit var badge:TextView
     private lateinit var status:TextView; private lateinit var errorText:TextView; private lateinit var secret:EditText
-    private lateinit var connButton:Button; private lateinit var retryTop:Button; private lateinit var refresh:Button
+    private lateinit var connButton:Button; private lateinit var retryTop:Button
     private lateinit var volume:SeekBar; private lateinit var volLabel:TextView; private lateinit var mute:Button
     private lateinit var lock:Button; private lateinit var shutdown:Button
     private val covers=ArtworkLoader { bitmap->if(::controls.isInitialized)controls.showCover(bitmap) }
@@ -268,8 +268,7 @@ class MainActivity:Activity() {
         wakeSettings=button("Указать MAC-адрес для включения"){configureWake()}
         extra.addView(wakeSettings,LinearLayout.LayoutParams(-1,-2).apply{bottomMargin=d(8)})
         extra.addView(button("Проверить обновления приложения"){if(GlobalRelease.configured(this))checkPublic(true) else checkUpdate(true)});space(extra,8)
-        val footer=row();refresh=button("Обновить данные"){handler.removeCallbacks(poller);poll()};weighted(footer,refresh);gap(footer)
-        weighted(footer,button("Забыть ПК"){AlertDialog.Builder(this).setTitle("Забыть этот ПК?").setMessage("Для подключения понадобится код с компьютера.").setNegativeButton("Отмена",null).setPositiveButton("Забыть"){_,_-> forgetPair()}.show()});extra.addView(footer)
+        extra.addView(button("Забыть ПК"){AlertDialog.Builder(this).setTitle("Забыть этот ПК?").setMessage("Для подключения понадобится код с компьютера.").setNegativeButton("Отмена",null).setPositiveButton("Забыть"){_,_-> forgetPair()}.show()})
         space(extra,12);extra.addView(text(getString(R.string.app_name)+" · "+BuildConfig.VERSION_NAME,13,muted))
         offline("Ждём ответ от ПК…",false)
     }
@@ -311,7 +310,7 @@ class MainActivity:Activity() {
     }
     private fun enable(){
         val yes=connected&&!busy;volume.visibility=if(connected && snapshot?.opt("volume_percent") is Number)View.VISIBLE else View.GONE;volume.isEnabled=yes && snapshot?.opt("volume_percent") is Number;mute.isEnabled=yes && snapshot?.opt("muted") is Boolean
-        shutdown.isEnabled=yes;lock.isEnabled=yes;refresh.isEnabled=!busy;retryTop.isEnabled=!busy
+        shutdown.isEnabled=yes;lock.isEnabled=yes;retryTop.isEnabled=!busy
         val visibleStatus=if(connected && active && !forgetting)snapshot else null
         val media=NowPlaying.from(visibleStatus)
         controls.render(visibleStatus,sampledAt,yes && active,media)

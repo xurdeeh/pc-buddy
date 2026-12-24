@@ -141,7 +141,26 @@ class Audit123ScreenTest {
             proceed.countDown();destroyGate.countDown(); if(!destroyed)ctl.pause().stop().destroy();file.delete()
         }
     }
-    @Test fun rapidRefreshCoalescesAndPrepareErrorsAreVisible(){
+    @Test fun dashboardRetriesOfflineThenKeepsPollingWithoutTapsUntilPaused(){
+        val ctl=Robolectric.buildActivity(MainActivity::class.java).setup();val a=ctl.get();val p=pair()
+        val reads=AtomicInteger()
+        val remote=RemoteApi(p){u->fake(u){if(u.path!="/api/status")404 else if(reads.incrementAndGet()==1)503 else 200}}
+        try{
+            field(a,"currentPair").set(a,p);field(a,"api").set(a,remote);call(a,"dashboard")
+            ctl.pause().resume()
+            val retry=field(a,"retryTop").get(a) as Button
+            awaitUi{reads.get()==1 && retry.isShown}
+            val looper=shadowOf(Looper.getMainLooper())
+            looper.idleFor(6500,TimeUnit.MILLISECONDS)
+            awaitUi{reads.get()==2 && !retry.isShown && (field(a,"badge").get(a) as TextView).text=="В сети"}
+            looper.idleFor(4000,TimeUnit.MILLISECONDS)
+            awaitUi{reads.get()==3 && !(field(a,"pollRunning").get(a) as Boolean)}
+            ctl.pause()
+            looper.idleFor(10,TimeUnit.SECONDS)
+            assertEquals(3,reads.get())
+        }finally{if(field(a,"active").get(a)==true)ctl.pause();ctl.stop().destroy()}
+    }
+    @Test fun rapidReconnectCoalescesAndPrepareErrorsAreVisible(){
         val ctl=Robolectric.buildActivity(MainActivity::class.java).setup();val a=ctl.get();val p=pair()
         val before=CountDownLatch(1);val release=CountDownLatch(1);val reads=AtomicInteger();val prepares=AtomicInteger()
         val remote=RemoteApi(p){u->fake(u){when(u.path){
@@ -154,8 +173,10 @@ class Audit123ScreenTest {
             val fixture=JSONObject("""{"cpu_percent":4,"gpu_percent":99,"gpu_temp_c":95,"gpu_sample_age_ms":11000,"apps":[{"id":"calculator","name":"Калькулятор"},{"id":"notepad","name":"Блокнот"}]}""")
             call(a,"update",JSONObject::class.java to fixture)
             val labels=texts(a.findViewById(android.R.id.content));assertFalse("Калькулятор" in labels || "Блокнот" in labels);assertTrue("Данные устарели" in labels);assertFalse(Mood.HOT.title in labels)
-            val refresh=field(a,"refresh").get(a) as Button
-            repeat(12){refresh.performClick()};assertTrue(before.await(2,TimeUnit.SECONDS));assertEquals(1,reads.get())
+            call(a,"offline",String::class.java to "Нет связи",Boolean::class.javaPrimitiveType!! to true)
+            val retry=field(a,"retryTop").get(a) as Button
+            assertTrue(retry.isShown)
+            repeat(12){retry.performClick()};assertTrue(before.await(2,TimeUnit.SECONDS));assertEquals(1,reads.get())
             release.countDown();awaitUi{reads.get()==2 && !(field(a,"pollRunning").get(a) as Boolean)}
             for((idx,key) in listOf("lock","shutdown").withIndex()){
                 (field(a,key).get(a) as Button).performClick()
