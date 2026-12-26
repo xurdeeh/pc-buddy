@@ -33,11 +33,13 @@ const CANCEL_TIMER: u16 = 105;
 const QUICK_APPS: u16 = 106;
 const UPDATE_TIMER: usize = 3;
 const UPDATE_DONE: u32 = WM_APP + 32;
+const REPAIR_DONE: u32 = WM_APP + 34;
 use crate::update_watch::{self, Action, Click, Status, Watch};
 const CLEAR_CLIP: usize = 1;
 const RESTORE: u32 = WM_APP + 31;
 const IDLE_NOTICE: &str =
     "Крестик сворачивает пульт в трей. Для остановки выбери «Выйти» в меню значка.";
+const INITIAL_NOTICE: &str = "Только домашняя сеть. Крестик сворачивает пульт в трей.";
 const NO_TRAY: &str = "Трей недоступен. Для выхода: Alt+Пробел → «Выйти из пульта».";
 const CF_UNICODETEXT_ID: u32 = 13;
 pub(super) const TITLE: &str = "PC Buddy";
@@ -187,6 +189,7 @@ struct State {
     timer: Cell<Option<UiTimer>>,
     hot: Cell<HWND>,
     updates: RefCell<Watch>,
+    repair_job: RefCell<Option<std::sync::mpsc::Receiver<&'static str>>>,
     update_notice: Cell<bool>,
     schedule: Cell<Option<update_watch::Schedule>>,
     demo_button_flags: u32,
@@ -218,7 +221,9 @@ fn visible_invitation(
 }
 fn footer_for(status: &Status, notice: &str, manual: bool, demo: bool) -> String {
     if notice != NO_TRAY
-        && (manual || notice == IDLE_NOTICE || matches!(status, Status::Full { .. }))
+        && (manual
+            || notice == IDLE_NOTICE
+            || (notice == INITIAL_NOTICE && matches!(status, Status::Full { .. })))
     {
         let detail = status.detail();
         if !detail.is_empty() {
@@ -251,9 +256,59 @@ fn offer_never_replaces_the_tray_hint_or_other_footer_notice() {
         page: None,
     };
     assert!(footer_for(&full, IDLE_NOTICE, false, false).contains("полный установщик"));
+    let cancelled = repair_feedback(Some("repair_cancelled"));
+    assert_eq!(footer_for(&full, cancelled, false, false), cancelled);
+}
+
+fn may_offer_repair(live: bool, paired: bool, note: &str) -> bool {
+    live && !paired && crate::identity::recoverable_public_status(note)
+}
+#[cfg(test)]
+#[test]
+fn repair_action_only_for_unpaired_live_public_consent_and_no_other_problem() {
+    let n = "Сеть или адрес ПК изменились. Восстановите доступ с телефона для своей домашней сети.";
+    assert!(may_offer_repair(true, false, n));
+    assert!(!may_offer_repair(false, false, n));
+    assert!(!may_offer_repair(true, true, n));
+    for n in [
+        "",
+        "Демо",
+        "Другая сеть или адаптер.",
+        "Сетевой порт недоступен",
+        "Сеть или адрес ПК изменились. Подмена статуса",
+    ] {
+        assert!(!may_offer_repair(true, false, n));
+    }
 }
 
 impl State {
+    fn repair_offered(&self) -> bool {
+        let i = self.invite.borrow();
+        may_offer_repair(
+            self.network.is_some() && !self.smoke,
+            !i.pairing.is_empty(),
+            &i.status,
+        )
+    }
+    fn repair_ready(&self) -> bool {
+        self.repair_offered()
+            && self.repair_job.borrow().is_none()
+            && !matches!(
+                self.updates.borrow().status,
+                Status::Installing | Status::SetupStarted
+            )
+    }
+    fn caption(&self, id: u16) -> &'static str {
+        if id == REVEAL && self.repair_offered() {
+            if self.repair_job.borrow().is_some() {
+                "Настройка…"
+            } else {
+                "Настроить доступ"
+            }
+        } else {
+            button_name(id, self.mode.get())
+        }
+    }
     fn footer(&self) -> String {
         footer_for(
             &self.updates.borrow().status,
@@ -434,7 +489,7 @@ unsafe fn set_mode(hwnd: HWND, s: &State, mode: Reveal) {
     for id in [COPY, REVEAL] {
         let b = GetDlgItem(hwnd, id as i32);
         if !b.is_null() {
-            SetWindowTextW(b, wide(button_name(id, mode)).as_ptr());
+            SetWindowTextW(b, wide(s.caption(id)).as_ptr());
             InvalidateRect(b, null(), 0);
         }
     }
@@ -445,12 +500,103 @@ unsafe fn apply_network_state(hwnd: HWND, s: &State, revision: u64, invite: Invi
     s.revision.set(Some(revision));
     clear_own_copy(hwnd, s);
     set_mode(hwnd, s, Reveal::Hidden);
+    render_repair_button(hwnd, s);
+}
+unsafe fn render_repair_button(hwnd: HWND, s: &State) {
     let b = GetDlgItem(hwnd, REVEAL as i32);
     if !b.is_null() {
-        enable_button(b, !s.invite.borrow().pairing.is_empty());
+        let caption = s.caption(REVEAL);
+        let enabled = !s.invite.borrow().pairing.is_empty() || s.repair_ready();
+        SetWindowTextW(b, wide(caption).as_ptr());
+        enable_button(b, enabled);
+        InvalidateRect(b, null(), 0);
     }
     update_accessible(hwnd, &s.live.value.get());
+    InvalidateRect(hwnd, null(), 0);
 }
+
+fn repair_feedback(error: Option<&str>) -> &'static str {
+    match error {
+        None => "Доступ настроен. Подожди несколько секунд, пока ПК снова станет доступен.",
+        Some("repair_cancelled") => "Настройка отменена. Доступ не подтверждён.",
+        Some("repair_stale") => "Сеть изменилась во время настройки. Проверь подключение ещё раз.",
+        Some("repair_version" | "repair_unavailable" | "no_channel" | "setup_unsupported") =>
+            "Нужен официальный мастер этой версии. Обнови PC Buddy или запусти свой Setup с --repair-public-home.",
+        Some("repair_not_confirmed") =>
+            "Доступ не подтверждён. Проверь домашний Ethernet и разрешение Windows, затем повтори.",
+        _ => "Мастер не запущен. Проверь интернет или запусти официальный Setup этой версии с --repair-public-home.",
+    }
+}
+
+unsafe fn start_repair(hwnd: HWND, s: &State) {
+    if !s.repair_ready() || IsWindowVisible(hwnd) == 0 || IsWindowEnabled(hwnd) == 0 {
+        return;
+    }
+    let Some(network) = s.network.clone() else {
+        return;
+    };
+    let revision = network.revision();
+    if s.revision.get() != Some(revision) {
+        return;
+    }
+    // This download and its fixed network-only mode require a fresh local click.
+    let answer = MessageBoxW(hwnd,
+        wide("Скачать проверенный мастер этой версии и открыть только настройку домашней сети? Программа останется запущенной. Windows запросит подтверждение отдельно.").as_ptr(),
+        wide("Настроить доступ с телефона").as_ptr(),
+        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2);
+    if answer != IDYES {
+        s.update_notice.set(false);
+        s.notice.set(repair_feedback(Some("repair_cancelled")));
+        render_updates(hwnd, s);
+        return;
+    }
+    if s.stop.load(Ordering::Acquire) || network.revision() != revision || !s.repair_ready() {
+        return;
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let stopped = s.stop.clone();
+    let h = hwnd as usize;
+    let worker = std::thread::Builder::new()
+        .name("network-repair".into())
+        .spawn(move || {
+            let result = crate::release::Source::repair_public_home(|| {
+                !stopped.load(Ordering::Acquire) && network.revision() == revision
+            });
+            if tx
+                .send(repair_feedback(result.as_ref().err().map(String::as_str)))
+                .is_ok()
+            {
+                PostMessageW(h as HWND, REPAIR_DONE, 0, 0);
+            }
+        });
+    if worker.is_ok() {
+        *s.repair_job.borrow_mut() = Some(rx);
+        s.notice
+            .set("Проверяю мастер настройки сети. Дождись его сообщения.");
+    } else {
+        s.notice.set("Не удалось запустить настройку доступа.");
+    }
+    s.update_notice.set(false);
+    render_updates(hwnd, s);
+}
+
+unsafe fn complete_repair(hwnd: HWND, s: &State) {
+    let feedback = {
+        let job = s.repair_job.borrow();
+        let Some(rx) = job.as_ref() else { return };
+        match rx.try_recv() {
+            Ok(msg) => msg,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => repair_feedback(Some("failed")),
+        }
+    };
+    s.repair_job.borrow_mut().take();
+    s.update_notice.set(false);
+    s.notice.set(feedback);
+    refresh_invite(hwnd, s);
+    render_updates(hwnd, s);
+}
+
 unsafe fn refresh_invite(hwnd: HWND, s: &State) {
     if let Some(net) = &s.network {
         if s.revision.get() != Some(net.revision()) {
@@ -870,6 +1016,7 @@ unsafe fn render_updates(hwnd: HWND, s: &State) {
         let w = s.updates.borrow();
         (
             w.busy()
+                || s.repair_job.borrow().is_some()
                 || matches!(
                     w.status,
                     Status::Checking | Status::Installing | Status::SetupStarted
@@ -883,12 +1030,14 @@ unsafe fn render_updates(hwnd: HWND, s: &State) {
         enable_button(control, !busy);
         InvalidateRect(control, null(), 0);
     }
-    update_accessible(hwnd, &s.live.value.get());
-    InvalidateRect(hwnd, null(), 0);
+    render_repair_button(hwnd, s);
 }
 
 unsafe fn queue_update(hwnd: HWND, s: &State, action: Action) {
-    if s.smoke || s.network.is_none() {
+    if s.smoke
+        || s.network.is_none()
+        || (matches!(&action, Action::Install(_)) && s.repair_job.borrow().is_some())
+    {
         return;
     }
     let h = hwnd as usize;
@@ -1007,7 +1156,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         },
                     )
                 } else {
-                    (std::borrow::Cow::Borrowed(button_name(id, s.mode.get())), 0)
+                    (std::borrow::Cow::Borrowed(s.caption(id)), 0)
                 };
                 button(
                     it.dc,
@@ -1214,6 +1363,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 }
                 REVEAL if lp != 0 && GetDlgItem(hwnd, REVEAL as i32) == lp as HWND => {
                     if s.invite.borrow().pairing.is_empty() {
+                        if IsWindowEnabled(lp as HWND) != 0 && IsWindowVisible(lp as HWND) != 0 {
+                            start_repair(hwnd, s);
+                        }
                         return 0;
                     }
                     let next = s.mode.get().next();
@@ -1247,6 +1399,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     queue_update(hwnd, s, Action::Check);
                 }
             }
+            0
+        }
+        REPAIR_DONE => {
+            complete_repair(hwnd, s);
             0
         }
         UPDATE_DONE => {
@@ -1768,6 +1924,7 @@ fn run_mode(
         schedule: Cell::new(None),
         update_notice: Cell::new(false),
         updates: RefCell::default(),
+        repair_job: RefCell::default(),
         invite: RefCell::new(invite),
         network,
         revision: Cell::new(None),
@@ -1777,7 +1934,7 @@ fn run_mode(
         mode: Cell::new(Reveal::Hidden),
         copied: Cell::new(None),
         tray: pair_tray::Tray::new(),
-        notice: Cell::new("Только домашняя сеть. Крестик сворачивает пульт в трей."),
+        notice: Cell::new(INITIAL_NOTICE),
         dpi: Cell::new(0),
     });
     unsafe {
@@ -2072,6 +2229,7 @@ pub fn preview(path: &std::path::Path) -> Result<(), String> {
             },
         ),
         hot: Cell::new(null_mut()),
+        repair_job: RefCell::default(),
         updates: RefCell::new({
             let mut w = Watch::default();
             if std::env::var("PC_BUDDY_DEMO_BUTTON_STATE").as_deref() == Ok("available") {

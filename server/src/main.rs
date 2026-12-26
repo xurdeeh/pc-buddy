@@ -119,7 +119,9 @@ fn run() -> Result<(), String> {
             writeln!(std::io::stdout().lock(), "{scope} {}", lan.ip)
                 .map_err(|_| "Не удалось передать сведения установщику.".into())
         }
-        [x, scope, addr] if x == "--authorize-public-home" => {
+        [x, scope, addr]
+            if x == "--authorize-public-home" || x == "--authorize-public-home-dynamic" =>
+        {
             instance::require_standard_token()?;
             let scope = scope
                 .to_str()
@@ -128,7 +130,11 @@ fn run() -> Result<(), String> {
                 .to_str()
                 .and_then(|s| s.parse::<Ipv4Addr>().ok())
                 .ok_or("Некорректный адрес ПК.")?;
-            identity::authorize_public(scope, ip)
+            if x == "--authorize-public-home-dynamic" {
+                identity::authorize_dynamic(scope, ip)
+            } else {
+                identity::authorize_public(scope, ip)
+            }
         }
         [x] if x == "--revoke-public-home" => {
             instance::require_standard_token()?;

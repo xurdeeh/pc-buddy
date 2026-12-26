@@ -58,7 +58,12 @@ class MainActivity:Activity() {
         offers.set(AppUpdate.Source.PUBLIC,state.pub);offers.set(AppUpdate.Source.LAN,state.lan);renderUpdate()
     }
     private var globalRunning=false;private var globalAgainAt=0L;private var updateRunning=false;private var checkedPin:String?=null;private var checkAgainAt=0L;private val offers=UpdateOffers();private val pendingInfo get()=offers.best
-    private var pollRunning=false;private var pollPending=false;private var forgetting=false;private var savingWake:Pairing?=null;private var pairGeneration=0
+    private var pollRunning=false;private var pollPending=false;private var forgetting=false;private var savingWake:Pairing?=null
+    @Volatile private var pairGeneration=0
+    private val reconnectWorker=Executors.newSingleThreadExecutor()
+    private var reconnectAttempt:ReconnectAttempt?=null
+    private var reconnectSave:Any?=null
+    private var nextReconnectAt=0L
     private var restoring=false;private var didRestore=false;private companion object { val vaultIO=Executors.newSingleThreadExecutor() }
     private val worker=Executors.newSingleThreadExecutor(); private val handler=Handler(Looper.getMainLooper())
     @Volatile private var epoch=0; @Volatile private var active=false; private var busy=false; private var dragging=false
@@ -110,9 +115,9 @@ class MainActivity:Activity() {
         checkPublic(false)
         if(api!=null){offline("Подключаемся к компьютеру…",false);poll()}else{if(::connButton.isInitialized)connButton.isEnabled=true;restorePair()}
     }
-    override fun onPause(){active=false;covers.clear();epoch++;installPermissionDialog?.dismiss();installPermissionDialog=null;finishInstallAttempt(installAttempt);busy=false;dragging=false;pollPending=false;handler.removeCallbacks(poller);confirmDialog?.dismiss();confirmDialog=null;if(::controls.isInitialized)controls.pause();if(::networkCard.isInitialized)networkCard.pause();super.onPause()}
+    override fun onPause(){active=false;cancelReconnect();covers.clear();epoch++;installPermissionDialog?.dismiss();installPermissionDialog=null;finishInstallAttempt(installAttempt);busy=false;dragging=false;pollPending=false;handler.removeCallbacks(poller);confirmDialog?.dismiss();confirmDialog=null;if(::controls.isInitialized)controls.pause();if(::networkCard.isInitialized)networkCard.pause();super.onPause()}
     override fun onPostResume(){super.onPostResume();scanned?.let{scanned=null;connect(it)}}
-    override fun onDestroy(){covers.close();observedPrefs?.unregisterOnSharedPreferenceChangeListener(offerListener);worker.shutdownNow();updateWorker.shutdownNow();super.onDestroy()}
+    override fun onDestroy(){cancelReconnect();reconnectWorker.shutdownNow();covers.close();observedPrefs?.unregisterOnSharedPreferenceChangeListener(offerListener);worker.shutdownNow();updateWorker.shutdownNow();super.onDestroy()}
     private fun d(n:Int)=(n*resources.displayMetrics.density+0.5f).toInt()
     private fun shape(color:Int,r:Int=16,stroke:Int=0)=GradientDrawable().apply{setColor(color);cornerRadius=d(r).toFloat();if(stroke!=0)setStroke(d(1),stroke)}
     private fun text(s:String,size:Int,c:Int=fg,bold:Boolean=false)=TextView(this).apply{
@@ -208,10 +213,10 @@ class MainActivity:Activity() {
         val e=epoch; worker.execute{if(e!=epoch || !active)return@execute;val r=runCatching(work);handler.post{if(!isDestroyed && e==epoch && active)r.fold(done,fail)}}
     }
     private fun connect(code:String){
-        if(busy)return
+        if(busy || reconnectSave!=null)return
         val p=try{Pairing.parse(code)}catch(t:Exception){errorText.text=t.message?:"Неверное приглашение.";return}
-        pairGeneration++;busy=true;connButton.isEnabled=false;errorText.setTextColor(muted);errorText.text="Проверяем защищённое соединение…"
-        // Do not treat extra QR fields as authenticated. Learn the Ethernet MAC from the pinned status,
+        cancelReconnect();pairGeneration++;busy=true;connButton.isEnabled=false;errorText.setTextColor(muted);errorText.text="Проверяем защищённое соединение…"
+        // Learn Wake-on-LAN information only from the pinned status, not from QR fields;
         // or, on legacy servers, from a separate explicit entry by the owner after pairing.
         val fresh=p.withWake(null,null)
         job({val remote=localApi(applicationContext,fresh);remote to remote.status()},{(remote,s)->
@@ -302,7 +307,7 @@ class MainActivity:Activity() {
     }
     private fun forgetPair(){
         if(forgetting)return
-        forgetting=true;busy=true;enable();covers.clear();epoch++;pairGeneration++;pollPending=false;handler.removeCallbacks(poller)
+        forgetting=true;cancelReconnect();busy=true;enable();covers.clear();epoch++;pairGeneration++;pollPending=false;handler.removeCallbacks(poller)
         vaultIO.execute{val result=runCatching{vault.clear()};runOnUiThread{
             if(isDestroyed)return@runOnUiThread
             forgetting=false;busy=false
@@ -322,7 +327,7 @@ class MainActivity:Activity() {
     private fun n(j:JSONObject,k:String)= (j.opt(k) as? Number)?.toDouble()?.takeIf{it.isFinite()&&it>=0.0}
     private fun f(v:Double)=String.format(Locale("ru","RU"),"%.1f",v)
     private fun update(j:JSONObject){
-        connected=true;snapshot=j;sampledAt=now();wakingUntil=0L;nextWake=0L;learnWake(j);title.text=j.optString("pc_name").takeIf{it.isNotBlank()}?:"Домашний ПК"
+        nextReconnectAt=0L;connected=true;snapshot=j;sampledAt=now();wakingUntil=0L;nextWake=0L;learnWake(j);title.text=j.optString("pc_name").takeIf{it.isNotBlank()}?:"Домашний ПК"
         val mood=moodFor(j);face.mood=mood;emotion.text=mood.title;emotion.setTextColor(if(mood==Mood.HOT)warn else fg);dot.setTextColor(Signal.green)
         if(badge.text!="В сети")badge.text="В сети";retryTop.visibility=View.GONE;badge.setTextColor(muted);status.visibility=View.GONE
         fun util(k:String){fields[k]?.text=n(j,k+"_percent")?.let{it.toInt().toString()+"%"}?:"—";fields[k+"Hint"]?.text=n(j,k+"_temp_c")?.let{it.toInt().toString()+" °C"}?:"Нет датчика"}
@@ -337,8 +342,9 @@ class MainActivity:Activity() {
         enable();checkUpdate(false);checkPublic(false)
     }
     private fun enable(){
-        val yes=connected&&!busy;volume.visibility=if(connected && snapshot?.opt("volume_percent") is Number)View.VISIBLE else View.GONE;volume.isEnabled=yes && snapshot?.opt("volume_percent") is Number;mute.isEnabled=yes && snapshot?.opt("muted") is Boolean
-        shutdown.isEnabled=yes;lock.isEnabled=yes;retryTop.isEnabled=!busy
+        val blocked=busy||reconnectSave!=null
+        val yes=connected&&!blocked;volume.visibility=if(connected && snapshot?.opt("volume_percent") is Number)View.VISIBLE else View.GONE;volume.isEnabled=yes && snapshot?.opt("volume_percent") is Number;mute.isEnabled=yes && snapshot?.opt("muted") is Boolean
+        shutdown.isEnabled=yes;lock.isEnabled=yes;retryTop.isEnabled=!blocked
         val visibleStatus=if(connected && active && !forgetting)snapshot else null
         val media=NowPlaying.from(visibleStatus)
         controls.render(visibleStatus,sampledAt,yes && active,media)
@@ -354,10 +360,10 @@ class MainActivity:Activity() {
             else->"Для включения нужен MAC-адрес Ethernet на ПК. Его также можно получить при подключении к обновлённой программе Windows."}
         val wakeLabel=if(!hasMac)"Указать MAC-адрес" else if(wakingUntil>now())"Отправить ещё раз" else "Включить ПК"
         if(wakeButton.contentDescription!=wakeLabel){wakeButton.contentDescription=wakeLabel;wakeButton.tooltipText=wakeLabel}
-        wakeButton.isEnabled=showWake&&!busy&&nextWake<=now()
+        wakeButton.isEnabled=showWake&&!blocked&&nextWake<=now()
         wakeSettings.visibility=if(currentPair!=null && (!connected || !hasMac || currentPair?.wakeManual==true))View.VISIBLE else View.GONE
         wakeSettings.text=if(hasMac)"Изменить MAC-адрес для включения" else "Указать MAC-адрес для включения"
-        wakeSettings.isEnabled=currentPair!=null&&!busy
+        wakeSettings.isEnabled=currentPair!=null&&!blocked
     }
     private fun offline(msg:String,error:Boolean=true){
         connected=false;snapshot=null;face.mood=Mood.OFFLINE;emotion.text=if(error)"ПК недоступен" else "Ищем ПК";emotion.setTextColor(muted);dot.setTextColor(muted);meters.values.forEach{it.value=0f};status.visibility=View.VISIBLE;val label=if(wakingUntil>now())"Ожидаем ПК" else if(error)"Нет связи" else "Подключение";if(badge.text!=label)badge.text=label;retryTop.visibility=if(error)View.VISIBLE else View.GONE;badge.setTextColor(if(wakingUntil>now())accent else if(error)warn else muted);status.text=if(wakingUntil>now())"Проверяем, когда ПК ответит по защищённому соединению…" else msg
@@ -470,7 +476,7 @@ class MainActivity:Activity() {
     private val poller=Runnable{poll()}
     private fun schedule(){handler.removeCallbacks(poller);if(active&&api!=null)handler.postDelayed(poller,if(connected||wakingUntil>now())4000L else 6500L)}
     private fun poll(){val a=api?:return;if(!active)return
-        if(busy||dragging){schedule();return}
+        if(busy||dragging||reconnectAttempt!=null||reconnectSave!=null){schedule();return}
         if(pollRunning){pollPending=true;return}
         val e=epoch;pollRunning=true;pollPending=false
         worker.execute{val r=runCatching{if(e!=epoch || !active)throw InterruptedException();a.status()}
@@ -478,9 +484,79 @@ class MainActivity:Activity() {
                 pollRunning=false
                 if(isDestroyed || !active)return@post
                 if(e==epoch && !busy && api===a){
-                    r.onSuccess{update(it)}.onFailure{if(it is SSLException||it is HttpFailure||it is WifiUnavailable)wakingUntil=0L;offline(report(it))}
+                    r.onSuccess{update(it)}.onFailure{if(it is SSLException||it is HttpFailure||it is WifiUnavailable)wakingUntil=0L;offline(report(it));tryReconnect(a,it)}
                 }
                 if(pollPending && !busy){pollPending=false;poll()}else schedule()
+            }
+        }
+    }
+    private fun cancelReconnect(){
+        reconnectAttempt?.cancel();reconnectAttempt=null;nextReconnectAt=0L
+    }
+    private fun tryReconnect(previousApi:RemoteApi,failure:Throwable){
+        val old=currentPair?:return
+        // Never retry a command or discover after rejected authentication. This path is
+        // called solely by the read-only status poll, only for network/SSL failures.
+        if(failure !is java.io.IOException &&
+            !(failure is HttpFailure && failure.status==503 && failure.reason in setOf("network_changed","network_unavailable")))return
+        if(!active || connected || !old.canReconnect || busy || forgetting || savingWake!=null ||
+            reconnectAttempt!=null || reconnectSave!=null || now()<nextReconnectAt)return
+        val attempt=ReconnectAttempt();reconnectAttempt=attempt;nextReconnectAt=now()+20000L
+        val e=epoch;val g=pairGeneration
+        showStatus("Ищем компьютер по защищённому соединению в домашней сети…")
+        reconnectWorker.execute{
+            val found=runCatching{attempt.find(applicationContext,old)}.getOrNull()
+            handler.post discovered@{
+                if(reconnectAttempt!==attempt)return@discovered
+                reconnectAttempt=null
+                if(isDestroyed || !active || e!=epoch || g!=pairGeneration || api!==previousApi ||
+                    currentPair!==old || busy || forgetting || savingWake!=null || connected){
+                    if(!isDestroyed && active)schedule()
+                    return@discovered
+                }
+                if(found==null){offline(report(failure));schedule();return@discovered}
+                // Serialize Vault writes with Wake edits and Forget. An epoch change or
+                // network move before the save prevents adopting the stale candidate.
+                val ticket=Any();reconnectSave=ticket;busy=true;enable()
+                val nextCode=found.pair.invitation()
+                fun revert(){
+                    // Runs on the same serialized Vault executor. Never overwrite another
+                    // pairing or a later Forget; those operations use their own generation.
+                    if(pairGeneration==g && vault.load()==nextCode)vault.save(old.invitation())
+                }
+                fun valid()=active && epoch==e && pairGeneration==g &&
+                    runCatching{found.stillOnLan(applicationContext,old)}.getOrDefault(false)
+                fun finish(saved:Boolean){
+                    reconnectSave=null;busy=false
+                    if(saved){
+                        currentPair=found.pair;api=localApi(applicationContext,found.pair)
+                        if(active){offline("Адрес ПК обновлён. Проверяем подключение…",false);poll()}
+                    }else if(active){offline(report(failure));schedule()}
+                }
+                vaultIO.execute{
+                    val saved=runCatching{commitRecovered(::valid,{vault.save(nextCode)},::revert)}.getOrDefault(false)
+                    handler.post committed@{
+                        if(reconnectSave!==ticket)return@committed
+                        if(isDestroyed || g!=pairGeneration || currentPair!==old || api!==previousApi){
+                            reconnectSave=null;return@committed
+                        }
+                        if(saved && !valid()){
+                            // Pause/network change may race the completed disk write and UI
+                            // callback. Keep controls blocked until conditional rollback ends.
+                            vaultIO.execute{
+                                val reverted=runCatching{revert()}.isSuccess
+                                handler.post reverted@{
+                                    if(reconnectSave!==ticket)return@reverted
+                                    if(isDestroyed || g!=pairGeneration || currentPair!==old || api!==previousApi){
+                                        reconnectSave=null;return@reverted
+                                    }
+                                    finish(false)
+                                    if(!reverted && active)showStatus("Не удалось завершить восстановление адреса. Повтори подключение.")
+                                }
+                            }
+                        }else finish(saved)
+                    }
+                }
             }
         }
     }
@@ -504,7 +580,12 @@ class MainActivity:Activity() {
         })
     }
     private fun storeWake(next:Pairing,done:((Boolean)->Unit)?=null) {
-        if(forgetting || savingWake===next)return
+        val current=currentPair
+        if(forgetting || reconnectSave!=null || current==null || current.origin!=next.origin ||
+            current.pin!=next.pin || current.spkiSha256!=next.spkiSha256 || current.token!=next.token){
+            done?.invoke(false);return
+        }
+        if(savingWake===next)return
         val g=pairGeneration;savingWake=next
         vaultIO.execute{val ok=runCatching{persistWake(next.invitation())}.isSuccess;runOnUiThread{
             if(isDestroyed || g!=pairGeneration || savingWake!==next)return@runOnUiThread
@@ -530,6 +611,7 @@ class MainActivity:Activity() {
         }else if(p.wakeMac!=null)storeWake(p.withWake(null,null))
     }
     private fun configureWake(){
+        if(reconnectSave!=null)return
         val p=currentPair?:return
         val box=column().apply{setPadding(d(22),d(8),d(22),0)}
         box.addView(text("Введи физический адрес Ethernet именно этого ПК. Его можно найти в Windows: Параметры → Сеть и Интернет → Ethernet.",15,muted));space(box,12)
@@ -542,7 +624,7 @@ class MainActivity:Activity() {
         dlg.show()
         val save=dlg.getButton(AlertDialog.BUTTON_POSITIVE);val auto=dlg.getButton(AlertDialog.BUTTON_NEUTRAL)
         fun submit(next:Pairing){
-            if(currentPair?.pin!=p.pin || forgetting){dlg.dismiss();return}
+            if(currentPair!==p || forgetting || reconnectSave!=null){dlg.dismiss();return}
             save.isEnabled=false;auto?.isEnabled=false
             storeWake(next){ok->
                 if(ok){dlg.dismiss();if(active)Toast.makeText(this,"Адрес сохранён. Сигнал не отправлялся.",Toast.LENGTH_SHORT).show()}
@@ -562,7 +644,7 @@ class MainActivity:Activity() {
     }
     private fun wake(){
         val p=currentPair?:return
-        if(connected||busy||p.wakeMac==null||nextWake>now())return
+        if(connected||busy||reconnectSave!=null||p.wakeMac==null||nextWake>now())return
         busy=true;handler.removeCallbacks(poller);enable()
         // Sending an explicit single datagram is never scheduled by the read-only polling loop.
         job({wakeTransport(this,p)},{busy=false;nextWake=now()+12000;wakingUntil=now()+90000

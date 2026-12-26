@@ -27,7 +27,10 @@ fun localApi(context:Context,pair:Pairing):RemoteApi {
     // Numeric address was already validated as RFC1918; never invoke DNS for a hostname.
     val ip=InetAddress.getByAddress(pair.host.split('.').map{it.toInt().toByte()}.toByteArray())
     return RemoteApi(pair,BoundRoute{url,consent->onSelectedLan({
-        cm.allNetworks.firstOrNull{net->
+        if(pair.canReconnect){
+            val selected=ReconnectLan.select(context,pair)?.takeIf{it.allowsCandidate(context,pair.host)}?:throw WifiUnavailable()
+            selected.network
+        }else cm.allNetworks.firstOrNull{net->
             val caps=cm.getNetworkCapabilities(net)
             caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)==true && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
                 && cm.getLinkProperties(net)?.routes?.any{r-> r.destination.prefixLength>0 && r.destination.contains(ip) && r.gateway?.isAnyLocalAddress!=false }==true

@@ -15,13 +15,19 @@ import javax.net.ssl.X509TrustManager
 
 // Deliberately not a data class: never include bearer credentials in a generated toString.
 class Pairing private constructor(val origin: String, val host: String, val pin: String, val token: String,
-    val wakeMac:String?=null, val wakeBroadcast:String?=null, val wakeManual:Boolean=false) {
+    val wakeMac:String?=null, val wakeBroadcast:String?=null, val wakeManual:Boolean=false, val spkiSha256:String?=null) {
+    internal val canReconnect get()=spkiSha256!=null && origin=="https://$host:47823"
+    internal fun relocated(address:String):Pairing {
+        require(canReconnect && isPrivateIPv4(address))
+        return Pairing("https://$address:47823",address,pin,token,wakeMac,wakeBroadcast,wakeManual,spkiSha256)
+    }
     fun withWake(mac:String?,broadcast:String?,manual:Boolean=false):Pairing {
         val m=Wake.macOrNull(mac)
-        return Pairing(origin,host,pin,token,m,if(m!=null)broadcast?.takeIf{isPrivateIPv4(it)}else null,m!=null&&manual)
+        return Pairing(origin,host,pin,token,m,if(m!=null)broadcast?.takeIf{isPrivateIPv4(it)}else null,m!=null&&manual,spkiSha256)
     }
     fun invitation():String {
         val j=JSONObject().put("url",origin).put("sha256",pin).put("token",token)
+        if(spkiSha256!=null)j.put("spki_sha256",spkiSha256)
         if(wakeMac!=null){j.put("wake_mac",wakeMac);j.put("wake_broadcast",wakeBroadcast);if(wakeManual)j.put("wake_manual",true)}
         return "pcr1:"+Base64.getUrlEncoder().withoutPadding().encodeToString(j.toString().toByteArray(StandardCharsets.UTF_8))
     }
@@ -39,7 +45,12 @@ class Pairing private constructor(val origin: String, val host: String, val pin:
             require(u.scheme=="https" && u.port in 1..65535 && raw=="https://"+h+":"+u.port && isPrivateIPv4(h)) {"Разрешён только локальный IPv4-адрес ПК по HTTPS."}
             val pin=obj.optString("sha256"); val token=obj.optString("token")
             require(hex.matches(pin) && hex.matches(token)) {"В коде нет действительных данных сопряжения."}
-            return Pairing(raw,h,pin,token).withWake(obj.optString("wake_mac"), obj.optString("wake_broadcast"), obj.optBoolean("wake_manual",false))
+            val spki=if(obj.has("spki_sha256")) {
+                val value=obj.opt("spki_sha256") as? String
+                require(value!=null && hex.matches(value)){"Недействительный ключ сопряжения."}
+                value
+            } else null
+            return Pairing(raw,h,pin,token,spkiSha256=spki).withWake(obj.optString("wake_mac"), obj.optString("wake_broadcast"), obj.optBoolean("wake_manual",false))
         }
         fun isPrivateIPv4(host:String):Boolean {
             val p=host.split('.'); if(p.size!=4 || p.any{ !it.matches(Regex("0|[1-9][0-9]{0,2}")) })return false
@@ -50,7 +61,8 @@ class Pairing private constructor(val origin: String, val host: String, val pin:
 }
 
 class HttpFailure(val status:Int,val reason:String?=null):Exception()
-// The LAN server certificate is self-signed: the owner's invitation pins its exact DER hash.
+// The LAN server certificate is self-signed: v1 invitations pin the exact leaf DER.
+// Invitations with spki_sha256 pin the stable public key; the current exact IP SAN is still mandatory.
 // Validate time and the paired IP SAN as well. This class is never used for the public feed.
 // Regression: ProtocolTest.requiresExactPinnedLeafAndExactIpSan and the loopback pairing test.
 @android.annotation.SuppressLint("CustomX509TrustManager")
@@ -60,8 +72,10 @@ class PinTrust(private val p:Pairing):X509TrustManager {
     override fun checkServerTrusted(chain:Array<out X509Certificate>?,authType:String?){
         val leaf=chain?.firstOrNull() ?: throw CertificateException("Missing certificate")
         leaf.checkValidity()
-        val want=ByteArray(32){i -> p.pin.substring(i*2,i*2+2).toInt(16).toByte()}
-        if(!MessageDigest.isEqual(want,MessageDigest.getInstance("SHA-256").digest(leaf.encoded)))
+        val pin=p.spkiSha256?:p.pin
+        val want=ByteArray(32){i -> pin.substring(i*2,i*2+2).toInt(16).toByte()}
+        val encoded=if(p.spkiSha256!=null)leaf.publicKey.encoded else leaf.encoded
+        if(!MessageDigest.isEqual(want,MessageDigest.getInstance("SHA-256").digest(encoded)))
             throw CertificateException("Certificate does not match pairing")
         // A pin alone is not sufficient: the exact private IPv4 must be in the certificate's IP SAN.
         if(leaf.subjectAlternativeNames?.any{it.size>=2 && it[0]==7 && it[1]==p.host}!=true)

@@ -70,6 +70,27 @@ impl Channel {
         };
         Ok(Self { base: b, gh_prefix })
     }
+    /// Narrow an already verified built-in GitHub channel to one release tag.
+    /// No tag path, URL, redirects to other tags, or publisher override is caller-controlled.
+    pub(super) fn for_release(&self, version: &str, built_base: Option<&str>) -> R<Self> {
+        if self.publisher_page(built_base).is_none() {
+            return Err(bad());
+        }
+        let v = super::version(version)?;
+        if v.iter().any(|&piece| piece > u16::MAX as u32) {
+            return Err(bad());
+        }
+        let prefix = self.gh_prefix.as_ref().ok_or_else(bad)?;
+        let path = format!("{prefix}v{version}/");
+        Ok(Self {
+            base: Url {
+                host: self.base.host.clone(),
+                path: path.clone(),
+            },
+            gh_prefix: Some(path),
+        })
+    }
+
     // Navigate only to the same GitHub project selected when this binary was built.
     // Local file overrides, alternate web feeds and offline feeds do not get a browser URL.
     #[allow(
@@ -282,6 +303,38 @@ mod tests {
         assert!(super::super::Source::Offline(std::path::PathBuf::new())
             .publisher_page()
             .is_none());
+    }
+    #[test]
+    fn recovery_tag_cannot_escape_running_version_or_switch_publishers() {
+        let base = "https://github.com/xurdeeh/pc-buddy/releases/latest/download/";
+        let channel = Channel::parse(base).unwrap();
+        let scoped = channel.for_release("1.3.1", Some(base)).unwrap();
+        assert_eq!(
+            scoped.base.path,
+            "/xurdeeh/pc-buddy/releases/download/v1.3.1/"
+        );
+        for path in [
+            "https://github.com/xurdeeh/pc-buddy/releases/download/v1.3.1/latest.json",
+            "https://release-assets.githubusercontent.com/asset?sig=example",
+        ] {
+            assert!(scoped.allowed(&url(path).unwrap()));
+        }
+        for path in [
+            "https://github.com/xurdeeh/pc-buddy/releases/download/v1.3.12/latest.json",
+            "https://github.com/xurdeeh/pc-buddy/releases/latest/download/latest.json",
+            "https://github.com/xurdeeh/other/releases/download/v1.3.1/latest.json",
+            "https://github.com/xurdeeh/pc-buddy/releases/download/v1.3.1/%2e%2e/latest.json",
+            "https://release-assets.githubusercontent.com.evil.example/a",
+        ] {
+            assert!(!scoped.allowed(&url(path).unwrap()));
+        }
+        for bad in ["../bad", "1.03.1", "65536.0.0", "latest", "1.3.1/..", ""] {
+            assert!(channel.for_release(bad, Some(base)).is_err());
+        }
+        assert!(channel.for_release("1.3.1", None).is_err());
+        let fork =
+            Channel::parse("https://github.com/some/fork/releases/latest/download/").unwrap();
+        assert!(fork.for_release("1.3.1", Some(base)).is_err());
     }
     #[test]
     fn release_redirect_policy() {

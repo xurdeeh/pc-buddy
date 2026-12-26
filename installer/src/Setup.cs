@@ -18,7 +18,7 @@ using Microsoft.Win32;
 internal sealed class Wizard:Form{
  readonly string prior;
  readonly TextBox dest=new TextBox();
- readonly CheckBox desktop=new CheckBox(),startup=new CheckBox(),lan=new CheckBox();
+ readonly CheckBox desktop=new CheckBox(),startup=new CheckBox(),lan=new CheckBox(),dhcp=new CheckBox();
  readonly Button choose=new Button(),install=new Button(),cancel=new Button();
  readonly Label info=new Label();bool busy;
 #if SENSOR_ADDON
@@ -80,6 +80,8 @@ internal sealed class Wizard:Form{
    var preview=L("",26,176,550,48,Font,violet);preview.AutoEllipsis=true;Controls.Add(preview);
    var tip=new ToolTip();Action refresh=()=>{try{string end=SelectedTarget(dest.Text.Trim(),prior);preview.Text="Будет установлено в: "+end;tip.SetToolTip(preview,end);}catch{preview.Text="Выберите локальный диск или родительскую папку.";tip.SetToolTip(preview,"");}};dest.TextChanged+=(o,e)=>refresh();refresh();
    Style(choose,"Обзор…",480,137,96,false);choose.Enabled=!upgrade;choose.Click+=(o,e)=>{using(var f=new FolderBrowserDialog{Description="Выберите диск или родительскую папку. Подпапка PC Buddy будет создана автоматически.",ShowNewFolderButton=false}){if(Directory.Exists(dest.Text))f.SelectedPath=dest.Text;if(f.ShowDialog(this)==DialogResult.OK)dest.Text=f.SelectedPath;}};Controls.Add(choose);
+   dhcp.Visible=false;dhcp.Enabled=false;dhcp.Checked=false;dhcp.AutoEllipsis=true;dhcp.ForeColor=fg;dhcp.BackColor=ink;
+   lan.CheckedChanged+=(o,e)=>{dhcp.Enabled=lan.Checked&&visiblePublic!=null;if(!dhcp.Enabled)dhcp.Checked=false;};
    string run=ReadReg(RunKey,RunName);
    int top=224;
    foreach(var ch in new[]{desktop,startup,lan}){ch.SetBounds(26,top,550,26);ch.ForeColor=fg;ch.BackColor=ink;ch.FlatStyle=FlatStyle.Standard;Controls.Add(ch);top+=32;}
@@ -134,13 +136,14 @@ internal sealed class Wizard:Form{
      string runtime=SelectRuntimeDirectory(dir,risk,priorRuntime);
      CheckRuntimeDestination(dir,runtime,priorRuntime);
      PublicHome approvedPublic=lan.Checked?visiblePublic:null;
+     bool allowDhcp=approvedPublic!=null&&dhcp.Enabled&&dhcp.Checked;
      if(Running()){MessageBox.Show(this,"Пульт уже запущен. В трее откройте его меню → Выход и снова нажмите «Установить». Установщик не остановит его принудительно.",Brand.Name);return;}
      string old=ReadReg(RunKey,RunName);
      if(startup.Checked&&!String.IsNullOrEmpty(old)&&!LegacyRun(old)&&!SameManagedRun(old,prior)&&!SameManagedRun(old,dir))throw new IOException("Автозапуск уже принадлежит другой копии. Снимите флажок или отключите старую запись.");
      string shortcut=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs),Brand.Name+".lnk");
      if(String.IsNullOrEmpty(prior)&&File.Exists(shortcut))throw new IOException("В меню Пуск уже есть одноимённый ярлык. Переименуйте его перед установкой.");
      if(desktop.Checked&&String.IsNullOrEmpty(prior)&&File.Exists(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),Brand.Name+".lnk")))throw new IOException("Одноимённый ярлык рабочего стола уже существует. Снимите флажок.");
-     busy=true;install.Enabled=choose.Enabled=cancel.Enabled=dest.Enabled=startup.Enabled=desktop.Enabled=lan.Enabled=false;info.Text="Идёт установка. Дождитесь завершения, прежде чем закрыть окно.";
+     busy=true;install.Enabled=choose.Enabled=cancel.Enabled=dest.Enabled=startup.Enabled=desktop.Enabled=lan.Enabled=dhcp.Enabled=false;info.Text="Идёт установка. Дождитесь завершения, прежде чем закрыть окно.";
      bool d=desktop.Checked,a=startup.Checked,network=lan.Checked;
 #if SENSOR_ADDON
      bool wantSensor=sensor.Checked;sensor.Enabled=removeSensor.Enabled=false;
@@ -158,7 +161,7 @@ internal sealed class Wizard:Form{
      // An explicitly unchecked legacy startup preference should not start a second copy.
      if(!a&&LegacyRun(old)&&Eq(old,ReadReg(RunKey,RunName)))using(var rk=Registry.CurrentUser.OpenSubKey(RunKey,true)){if(rk!=null)rk.DeleteValue(RunName,false);}
      string net="";
-     if(network){try{int ec=await Task.Run(()=>approvedPublic==null?Firewall(runtime):PublicFirewall(runtime,approvedPublic));net=ec==13?"\nДоступ в общедоступной сети не подтверждён: проверьте сеть и повторите настройку. Профиль Windows не менялся.":ec==0?"\nДоступ телефона в домашней сети настроен.":ec==12?"\nWindows относит сеть к общедоступным. Правила не изменены. Подключитесь к доверенной частной домашней сети и повторите настройку.":ec==11?"\nНастройка сети ещё выполняется. Дождитесь её завершения, прежде чем повторять.":"\nДоступ не подтверждён. См. Readme.txt в папке установки.";}catch{net="\nНастройка сети отменена или недоступна. См. Readme.txt.";}}
+     if(network){try{int ec=await Task.Run(()=>approvedPublic==null?Firewall(runtime):PublicFirewall(runtime,approvedPublic,allowDhcp));net=ec==13?"\nДоступ в общедоступной сети не подтверждён: проверьте сеть и повторите настройку. Профиль Windows не менялся.":ec==0?"\nДоступ телефона в домашней сети настроен.":ec==12?"\nWindows относит сеть к общедоступным. Правила не изменены. Подключитесь к доверенной частной домашней сети и повторите настройку.":ec==11?"\nНастройка сети ещё выполняется. Дождитесь её завершения, прежде чем повторять.":"\nДоступ не подтверждён. См. Readme.txt в папке установки.";}catch{net="\nНастройка сети отменена или недоступна. См. Readme.txt.";}}
 #if SENSOR_ADDON
      if(wantSensor){info.Text="Настройка дополнительного датчика…";try{int ec=await Task.Run(()=>SensorAddon.Run(false));net+="\n"+SensorAddon.Result(ec,false);}catch(Exception e){net+="\nДополнительный датчик не настроен: "+e.Message;}}
 #endif
@@ -168,7 +171,7 @@ internal sealed class Wizard:Form{
 #if SENSOR_ADDON
      sensor.Enabled=removeSensor.Enabled=true;
 #endif
-     choose.Enabled=String.IsNullOrEmpty(prior);startup.Enabled=true;info.Text="Установка не завершена. Исправьте причину и попробуйте снова.";MessageBox.Show(this,e.Message,Brand.Name,MessageBoxButtons.OK,MessageBoxIcon.Warning);}
+     choose.Enabled=String.IsNullOrEmpty(prior);startup.Enabled=true;dhcp.Enabled=lan.Checked&&visiblePublic!=null;info.Text="Установка не завершена. Исправьте причину и попробуйте снова.";MessageBox.Show(this,e.Message,Brand.Name,MessageBoxButtons.OK,MessageBoxIcon.Warning);}
  }
  static void Install(string dir,bool desktop,bool startup){
    using(var held=Safety.Reserve(dir,""))InstallAt(dir,dir,desktop,startup);
@@ -243,6 +246,22 @@ internal sealed class Wizard:Form{
   }
  }
  PublicHome visiblePublic;
+ void ShowDhcpOption(PublicHome home){
+  if(Controls.Contains(dhcp))return;
+  // Insert just one row when Public Ethernet is positively identified; keep the other layouts compact.
+  SuspendLayout();
+  try{
+   int row=startup.Top-desktop.Top;
+   foreach(Control c in Controls)if(c.Top>lan.Top)c.Top+=row;
+   ClientSize=new Size(ClientSize.Width,ClientSize.Height+row);
+   dhcp.SetBounds(lan.Left,lan.Top+row,lan.Width,lan.Height);
+   dhcp.Text="Автоподключение при смене IP ПК внутри "+home.Cidr;
+   dhcp.Enabled=lan.Checked;dhcp.Checked=false;dhcp.Visible=true;Controls.Add(dhcp);
+   dhcp.CheckedChanged+=(o,e)=>{info.Text=dhcp.Checked?
+    "Автоподключение: и адрес ПК, и адрес телефона должны быть в "+home.Cidr+". Только этот Ethernet, PC Buddy и TCP 47823.":
+    "Доступ только на текущем адресе ПК "+home.Ip+" для телефонов из "+home.Cidr+". Профиль Windows не изменится.";};
+  }finally{ResumeLayout();}
+ }
  async Task ShowNetwork(){
   if(IsFixtureBuild()||Environment.GetCommandLineArgs().Length!=1)return;
   string originalInfo=info.Text;bool found=false;
@@ -254,7 +273,7 @@ internal sealed class Wizard:Form{
    var home=await Task.Run(()=>DiscoverPublic());
    if(home==null||busy||IsDisposed)return;
    // An already selected Private action must never turn into Public consent.
-   lan.Checked=false;visiblePublic=home;found=true;
+   lan.Checked=false;visiblePublic=home;found=true;ShowDhcpOption(home);
    lan.Text="Разрешить телефон в общедоступной сети «"+home.Network+"» (UAC)";
    info.Text="Только эта домашняя сеть Ethernet: "+home.Cidr+", адрес ПК "+home.Ip+". В чужой сети не включайте. Профиль Windows не изменится.";
   }catch{/* Unknown network: original Private-only path remains fail-closed. */}
@@ -308,7 +327,7 @@ internal sealed class Wizard:Form{
  static System.Threading.EventWaitHandle Signal(string name,System.Security.AccessControl.EventWaitHandleSecurity acl){
   bool made;var ev=new System.Threading.EventWaitHandle(false,System.Threading.EventResetMode.ManualReset,name,out made,acl);if(!made){ev.Dispose();throw new IOException("Конфликт сеанса настройки сети.");}return ev;
  }
- static int PublicFirewall(string dir,PublicHome home){
+ static int PublicFirewall(string dir,PublicHome home,bool allowDhcp){
   if(IsFixtureBuild()||Safety.Elevated())throw new InvalidOperationException("Public setup requires the ordinary user.");
   Safety.CheckAncestors(dir);
   string exe=Path.Combine(dir,"PocketPCRemote.exe");
@@ -322,13 +341,13 @@ internal sealed class Wizard:Form{
    foreach(var who in new[]{identity.User,new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.BuiltinAdministratorsSid,null),new System.Security.Principal.SecurityIdentifier(System.Security.Principal.WellKnownSidType.LocalSystemSid,null)})
     acl.AddAccessRule(new System.Security.AccessControl.EventWaitHandleAccessRule(who,System.Security.AccessControl.EventWaitHandleRights.FullControl,System.Security.AccessControl.AccessControlType.Allow));
    using(var ready=Signal(token+"R",acl))using(var yes=Signal(token+"Y",acl))using(var no=Signal(token+"N",acl)){
-    string src=SystemModules+TargetVars(exe)+"$GrantScope='"+home.Scope+"';$GrantIp='"+home.Ip+"';$OwnerSid='"+identity.User.Value+"';$Token='"+token+"'\n"+Script("FirewallPins.ps1")+"\n"+Script("PublicNetwork.ps1")+"\n"+Script("PublicFirewall.ps1")+"\n"+Script("PublicFirewallEntry.ps1");
+    string src=SystemModules+TargetVars(exe)+(allowDhcp?"$GrantDynamic=$true\n":"$GrantDynamic=$false\n")+"$GrantScope='"+home.Scope+"';$GrantIp='"+home.Ip+"';$OwnerSid='"+identity.User.Value+"';$Token='"+token+"'\n"+Script("FirewallPins.ps1")+"\n"+Script("PublicNetwork.ps1")+"\n"+Script("PublicFirewall.ps1")+"\n"+Script("PublicFirewallEntry.ps1");
     using(var p=Process.Start(new ProcessStartInfo(PowerShell,ScriptArgs(src)){UseShellExecute=true,Verb="runas",WorkingDirectory=Environment.SystemDirectory,WindowStyle=ProcessWindowStyle.Hidden})){
      bool acknowledged=false;
      try{
       var watch=Stopwatch.StartNew();
       while(!ready.WaitOne(150)){if(p.HasExited||watch.ElapsedMilliseconds>60000)return 13;}
-      var result=RunReadOnly(new ProcessStartInfo(exe,"--authorize-public-home "+home.Scope+" "+home.Ip){WorkingDirectory=dir});
+      var result=RunReadOnly(new ProcessStartInfo(exe,(allowDhcp?"--authorize-public-home-dynamic ":"--authorize-public-home ")+home.Scope+" "+home.Ip){WorkingDirectory=dir});
       if(result==null)return 13;yes.Set();acknowledged=true;
       return p.WaitForExit(10000)&&p.ExitCode==0?0:13;
      }finally{if(!acknowledged){no.Set();p.WaitForExit(10000);}}
@@ -336,7 +355,27 @@ internal sealed class Wizard:Form{
    }
   }
  }
+ // Network-only mode. No MSI install, EXE replacement, pairing reset, service, or network profile change.
+ static int RepairPublicHome(){
+  if(IsFixtureBuild()||Safety.Elevated())return 13;
+  string installed=RegisteredInstall(ReadReg(Brand.RegKey,"Path"));
+  string runtime=ReadReg(Brand.RegKey,"RuntimePath");
+  if(String.IsNullOrEmpty(installed)||String.IsNullOrEmpty(runtime)||
+     !(Eq(EqPath(runtime),installed)||Eq(EqPath(runtime),EqPath(ProtectedRuntimePath())))||!Directory.Exists(runtime))return 13;
+  using(var held=Safety.Reserve(runtime,"")){
+   VerifyInstalled(runtime);
+   // Use only this setup's verified embedded build for ordinary discovery. PublicFirewall checks the installed EXE again.
+   var home=DiscoverPublic();
+   if(home==null){MessageBox.Show("Не удалось подтвердить ранее настроенную домашнюю сеть Ethernet. Доступ не изменён.",Brand.Name);return 13;}
+   string prompt="Разрешить этому ПК менять IP внутри вашей домашней сети Ethernet "+home.Cidr+"?\n\nТекущий адрес: "+home.Ip+". Правило разрешит TCP 47823 только для PC Buddy, этого адаптера и локальных адресов указанной подсети. Выберите «Нет», если не узнаёте сеть. Windows запросит подтверждение администратора.";
+   if(MessageBox.Show(prompt,Brand.Name+" — восстановление доступа",MessageBoxButtons.YesNo,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)!=DialogResult.Yes)return 6;
+   int result=PublicFirewall(runtime,home,true);
+   MessageBox.Show(result==0?"Доступ настроен. Вернитесь в PC Buddy.":"Доступ не подтверждён: проверьте сеть и повторите настройку.",Brand.Name);
+   return result;
+  }
+ }
  [STAThread] public static int Main(string[] args){
+   if(args.Length==1&&args[0]=="--repair-public-home"){try{return RepairPublicHome();}catch(System.ComponentModel.Win32Exception e){if(e.NativeErrorCode==1223)return 6;MessageBox.Show("Не удалось запустить настройку доступа. Изменения не подтверждены.",Brand.Name);return 13;}catch(Exception){MessageBox.Show("Этот сетевой мастер недоступен или не совпадает с установленной версией. Установка и сопряжение не изменялись.",Brand.Name);return 13;}}
 #if SENSOR_ADDON
    if(args.Length==1&&args[0]=="--remove-sensor"){try{if(!SensorAddon.ConfirmRemove(null))return 6;int code=SensorAddon.Run(true);MessageBox.Show(SensorAddon.Result(code,true),Brand.Name);return code;}catch(Exception e){MessageBox.Show(e.Message,Brand.Name);return 7;}}
 #endif

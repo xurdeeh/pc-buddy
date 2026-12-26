@@ -114,6 +114,24 @@ fn setup_only_comes_from_official_compiled_online_channel() {
     }
 }
 #[test]
+fn public_repair_requires_exact_signed_installed_release_and_bytes() {
+    let m = manifest();
+    assert!(check_repair_identity(&m, "2.0.0", b"pc").is_ok());
+    for (v, bytes) in [
+        ("1.9.9", &b"pc"[..]),
+        ("2.0.1", b"pc"),
+        ("2.0.0", b"PC"),
+        ("2.0.0", b"p"),
+    ] {
+        assert!(check_repair_identity(&m, v, bytes).is_err());
+    }
+    assert!(repair_result(Some(0)).is_ok());
+    assert_eq!(repair_result(Some(6)).unwrap_err(), "repair_cancelled");
+    assert!(repair_result(Some(13)).is_err());
+    assert!(repair_result(None).is_err());
+}
+
+#[test]
 fn verified_stage_calls_a_fake_once_with_pins_and_preserves_unrelated_files() {
     let root = known_local_data().unwrap().join(format!(
         "PCBuddy-setup-test-{}-{}",

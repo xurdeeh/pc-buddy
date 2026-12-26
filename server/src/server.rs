@@ -1,3 +1,5 @@
+#[path = "discovery.rs"]
+mod discovery;
 use crate::{api::Api, identity::Identity, lan::Lan};
 use hyper::{server::conn::http1, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -190,6 +192,7 @@ impl NetworkView {
 }
 
 struct Active {
+    announcer: Option<discovery::Announcer>,
     lan: Lan,
     start: i64,
     end: i64,
@@ -243,6 +246,7 @@ fn start(lan: Lan, reset: bool) -> Result<Active, crate::lan::DiscoveryError> {
     let (stop, rx) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(serve_bound(socket, Origin::Home(lan), tls, api.clone(), rx));
     Ok(Active {
+        announcer: discovery::Announcer::new(&p.id.token),
         lan,
         start: p.start,
         end: p.end,
@@ -380,7 +384,9 @@ pub async fn supervise(
     let mut anchor: Option<Lan> = None;
     let mut probe = Probe::default();
     loop {
+        let verified_at = std::time::Instant::now();
         let candidate = tokio::select! {biased;_=&mut quit=>break,r=probe.sample(Duration::from_secs(3),crate::lan::classify)=>r};
+        let observed = candidate.as_ref().ok().copied();
         apply_sample(
             &view,
             &mut active,
@@ -394,7 +400,22 @@ pub async fn supervise(
         // IP Helper notifications wake immediately after lease or interface changes.
         // Fallback covers missing notifications (e.g. category-only change), certificate
         // deadlines and delayed DHCP. No UI/CPU sampling runs while this task waits.
-        let delay = if active.is_some() {
+        let mut advertising = false;
+        if let Some(a) = active.as_mut() {
+            // classify() completed successfully in this same iteration. Do not send if
+            // bind/rotation took too long, the listener ended, or local consent has changed.
+            if discovery::may_announce(a.lan, observed, !a.task.is_finished(), verified_at, || {
+                crate::identity::allows_discovery(a.lan)
+            }) {
+                if let Some(sender) = &mut a.announcer {
+                    advertising = true;
+                    sender.tick(a.lan, a.start, a.end, crate::identity::now());
+                }
+            }
+        }
+        let delay = if advertising {
+            discovery::PERIOD
+        } else if active.is_some() {
             Duration::from_secs(30)
         } else {
             Duration::from_secs(8)
@@ -519,6 +540,7 @@ mod network_tests {
             let retired = Arc::new(AtomicBool::new(false));
             let record = retired.clone();
             let fake = Active {
+                announcer: None,
                 lan,
                 start: 0,
                 end: i64::MAX,

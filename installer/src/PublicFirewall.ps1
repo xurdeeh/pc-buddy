@@ -13,21 +13,28 @@ function Confirm-PublicPath($path,$sid) {
   if($leaf){$leaf=$false;$item=$item.Directory}else{$item=$item.Parent}
  }
 }
-function Set-VerifiedPublicRule($path,$scope,$ip,$sid,[scriptblock]$ready) {
+function Set-VerifiedPublicRule($path,$scope,$ip,$sid,[scriptblock]$ready,[switch]$Dynamic) {
  Confirm-PublicPath $path $sid
  function Current {
   $now=Read-PublicNetwork
   if($now.Scope -cne $scope -or $now.Ip -cne $ip){throw 'Network changed'}
   return $now
  }
- $f=Current;$group='PC Buddy Public Ethernet'
+ $f=Current
+ # Explicit opt-in only. Each policy has a distinct identity. Never adopt or widen a /32 rule.
+ $group='PC Buddy Public Ethernet';$prefix='PocketPCRemote-Approved-Ethernet-';$key=$scope+"|"+$ip
+ $locals=@($ip);$local=$ip;$title='PC Buddy: trusted home Ethernet (Public)'
+ if($Dynamic){
+  $group='PC Buddy DHCP Ethernet';$prefix='PocketPCRemote-DHCP-Ethernet-';$key=$scope
+  $locals=@($f.Cidr,$f.Dotted);$local=$f.Cidr;$title='PC Buddy: trusted home DHCP Ethernet (Public)'
+ }
  $sha=[Security.Cryptography.SHA256]::Create()
- try{$id=[BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($path.ToUpperInvariant()+"|"+$scope+"|"+$ip))).Replace('-','')}finally{$sha.Dispose()}
- $name='PocketPCRemote-Approved-Ethernet-'+$id
+ try{$id=[BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($path.ToUpperInvariant()+"|"+$key))).Replace('-','')}finally{$sha.Dispose()}
+ $name=$prefix+$id
  function Exact($r){
   if(!$r -or $r.Name -cne $name -or $r.Group -cne $group -or $r.Enabled -ne 'True' -or $r.Direction -ne 'Inbound' -or $r.Action -ne 'Allow' -or $r.Profile.ToString() -ne 'Public' -or $r.EdgeTraversalPolicy -ne 'Block'){return $false}
   $ap=@($r|Get-NetFirewallApplicationFilter);$a=@($r|Get-NetFirewallAddressFilter);$p=@($r|Get-NetFirewallPortFilter);$i=@($r|Get-NetFirewallInterfaceFilter)
-  return ($ap.Count -eq 1 -and $a.Count -eq 1 -and $p.Count -eq 1 -and $i.Count -eq 1 -and $ap[0].Program -ieq $path -and (@($a[0].LocalAddress) -join ',') -ceq $ip -and (@($a[0].RemoteAddress) -join ',') -in @($f.Cidr,$f.Dotted) -and (@($i[0].InterfaceAlias) -join ',') -ieq $f.Alias -and $p[0].Protocol -eq 'TCP' -and (@($p[0].LocalPort) -join ',') -eq '47823' -and (@($p[0].RemotePort) -join ',') -eq 'Any')
+  return ($ap.Count -eq 1 -and $a.Count -eq 1 -and $p.Count -eq 1 -and $i.Count -eq 1 -and $ap[0].Program -ieq $path -and (@($a[0].LocalAddress) -join ',') -cin $locals -and (@($a[0].RemoteAddress) -join ',') -in @($f.Cidr,$f.Dotted) -and (@($i[0].InterfaceAlias) -join ',') -ieq $f.Alias -and $p[0].Protocol -eq 'TCP' -and (@($p[0].LocalPort) -join ',') -eq '47823' -and (@($p[0].RemotePort) -join ',') -eq 'Any')
  }
  $created=$null;$committed=$false
  try{
@@ -35,7 +42,7 @@ function Set-VerifiedPublicRule($path,$scope,$ip,$sid,[scriptblock]$ready) {
   if($old.Count -gt 1 -or ($old.Count -eq 1 -and !(Exact $old[0]))){throw 'Unmanaged rule'}
   if(!$old.Count){
    $f=Current
-   $created=New-NetFirewallRule -PolicyStore PersistentStore -Name $name -DisplayName 'PC Buddy: trusted home Ethernet (Public)' -Group $group -Direction Inbound -Action Allow -Enabled True -Profile Public -Program $path -Protocol TCP -LocalPort 47823 -LocalAddress $ip -RemoteAddress $f.Cidr -InterfaceAlias $f.Alias -EdgeTraversalPolicy Block -ErrorAction Stop
+   $created=New-NetFirewallRule -PolicyStore PersistentStore -Name $name -DisplayName $title -Group $group -Direction Inbound -Action Allow -Enabled True -Profile Public -Program $path -Protocol TCP -LocalPort 47823 -LocalAddress $local -RemoteAddress $f.Cidr -InterfaceAlias $f.Alias -EdgeTraversalPolicy Block -ErrorAction Stop
   }
   foreach($store in @('PersistentStore','ActiveStore')){
    $rules=@(Get-NetFirewallRule -PolicyStore $store -Name $name -ErrorAction Stop)

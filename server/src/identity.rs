@@ -65,6 +65,21 @@ pub fn local_fixture(ip: Ipv4Addr) -> Result<Identity, String> {
 fn create_names(names: Vec<String>, now: time::OffsetDateTime) -> Result<Identity, String> {
     let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
         .map_err(|_| "Не удалось создать ключ TLS.")?;
+    issue(
+        names,
+        key,
+        hex(&random::<32>()?),
+        now - time::Duration::minutes(10),
+        now + time::Duration::days(730),
+    )
+}
+fn issue(
+    names: Vec<String>,
+    key: KeyPair,
+    token: String,
+    not_before: time::OffsetDateTime,
+    not_after: time::OffsetDateTime,
+) -> Result<Identity, String> {
     // rcgen parses IP strings into iPAddress SAN, rather than a DNS name.
     let mut params =
         CertificateParams::new(names).map_err(|_| "Некорректный адрес сертификата.")?;
@@ -72,8 +87,8 @@ fn create_names(names: Vec<String>, now: time::OffsetDateTime) -> Result<Identit
     params
         .distinguished_name
         .push(DnType::CommonName, "Pocket PC Remote");
-    params.not_before = now - time::Duration::minutes(10);
-    params.not_after = now + time::Duration::days(730);
+    params.not_before = not_before;
+    params.not_after = not_after;
     params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
     let cert = params
@@ -82,10 +97,25 @@ fn create_names(names: Vec<String>, now: time::OffsetDateTime) -> Result<Identit
     Ok(Identity {
         cert: cert.der().to_vec(),
         key: key.serialize_der(),
-        token: hex(&random::<32>()?),
+        token,
     })
 }
 impl Identity {
+    fn signing_key(&self) -> Result<KeyPair, String> {
+        KeyPair::from_pkcs8_der_and_sign_algo(
+            &rustls::pki_types::PrivatePkcs8KeyDer::from(self.key.as_slice()),
+            &PKCS_ECDSA_P256_SHA256,
+        )
+        .map_err(|_| bad())
+    }
+    fn spki_fingerprint(&self) -> Result<String, String> {
+        use rcgen::PublicKeyData;
+        Ok(hex(digest(
+            &SHA256,
+            &self.signing_key()?.subject_public_key_info(),
+        )
+        .as_ref()))
+    }
     pub fn fingerprint(&self) -> String {
         hex(digest(&SHA256, &self.cert).as_ref())
     }
@@ -94,7 +124,12 @@ impl Identity {
         self.pairing_wake(ip, port, None)
     }
     pub fn pairing_wake(&self, ip: Ipv4Addr, port: u16, wake: Option<crate::lan::Wake>) -> String {
-        let json = serde_json::json!({"url":format!("https://{ip}:{port}"),"sha256":self.fingerprint(),"token":self.token,"wake_mac":wake.as_ref().map(|w|&w.mac),"wake_broadcast":wake.map(|w|w.broadcast)});
+        let mut json = serde_json::json!({"url":format!("https://{ip}:{port}"),"sha256":self.fingerprint(),"token":self.token,"wake_mac":wake.as_ref().map(|w|&w.mac),"wake_broadcast":wake.map(|w|w.broadcast)});
+        // Legacy readers ignore the additional field and still pin the exact leaf.
+        // On an unparseable key the strong existing pin remains present; server TLS refuses a broken key.
+        if let Ok(pin) = self.spki_fingerprint() {
+            json["spki_sha256"] = pin.into();
+        }
         format!("pcr1:{}", B64.encode(json.to_string()))
     }
 }
@@ -343,9 +378,21 @@ pub(crate) fn profile_lock(dir: &Path) -> Result<fs::File, String> {
 
 const PUBLIC_FILE: &str = "public-home-consent.dpapi";
 // Domain separation: a copied home-network.dpapi must never count as a Public opt-in.
+const PUBLIC_MISMATCH: &str =
+    "Сеть или адрес ПК изменились. Восстановите доступ с телефона для своей домашней сети.";
+pub(crate) fn recoverable_public_status(note: &str) -> bool {
+    note == NO_CONSENT || note == PUBLIC_MISMATCH
+}
 const PUBLIC_SCHEMA: &str = "PCBuddy:public-home:v1:";
+const DYNAMIC_SCHEMA: &str = "PCBuddy:public-home:v2:";
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PublicMode {
+    Exact(Ipv4Addr),
+    Dynamic,
+}
 const MAX_CONSENT_BLOB: usize = 4096;
-const NO_CONSENT: &str = "Общедоступная сеть. Чтобы подключить телефон дома, разрешите именно эту сеть в установщике PC Buddy.";
+const NO_CONSENT: &str =
+    "Общедоступная сеть. Для подключения телефона подтвердите свою домашнюю сеть.";
 
 fn consent_error() -> String {
     "Разрешение для общедоступной сети недоступно или повреждено. Повторите настройку в установщике.".into()
@@ -358,7 +405,34 @@ fn consent_path_exists(file: &Path) -> Result<bool, String> {
         _ => Err(consent_error()),
     }
 }
+fn usable_dynamic_ip(scope: &str, ip: Ipv4Addr) -> bool {
+    // Scope was canonicalized when the grant was read; reconfirm that even a
+    // mismatched internal caller cannot present an off-subnet, router or broadcast IP.
+    let mut fields = scope.rsplit(':');
+    let Some(router) = fields.next().and_then(|v| v.parse::<Ipv4Addr>().ok()) else {
+        return false;
+    };
+    let Some((base, prefix)) = fields.next().and_then(|v| v.split_once('/')) else {
+        return false;
+    };
+    let (Ok(base), Ok(bits)) = (base.parse::<Ipv4Addr>(), prefix.parse::<u8>()) else {
+        return false;
+    };
+    if !(16..=30).contains(&bits) {
+        return false;
+    }
+    let host = u32::MAX >> bits;
+    let n = u32::from(ip);
+    ip != router && n & !host == u32::from(base) && n & host != 0 && n & host != host
+}
 fn consent_for(dir: &Path, home: &str, ip: Ipv4Addr) -> Result<(), crate::lan::DiscoveryError> {
+    consent_mode(dir, home, ip).map(|_| ())
+}
+fn consent_mode(
+    dir: &Path,
+    home: &str,
+    ip: Ipv4Addr,
+) -> Result<PublicMode, crate::lan::DiscoveryError> {
     use crate::lan::DiscoveryError::Waiting;
     if !check_directory(dir)? {
         return Err(Waiting(NO_CONSENT));
@@ -381,13 +455,18 @@ fn consent_for(dir: &Path, home: &str, ip: Ipv4Addr) -> Result<(), crate::lan::D
     // substitution and replacement cannot reuse a stale decision; unchanged bytes need not
     // invoke the DPAPI service for every metrics poll. No pairing material is cached here.
     use std::sync::Mutex;
-    type ConsentCache = Option<(Vec<u8>, String, Ipv4Addr)>;
+    type ConsentCache = Option<(Vec<u8>, String, PublicMode)>;
     static LAST: Mutex<ConsentCache> = Mutex::new(None);
     let mut cache = LAST.lock().map_err(|_| consent_error())?;
-    let allowed = match cache.as_ref() {
-        Some((sealed, scope, saved_ip)) if *sealed == blob => scope == home && *saved_ip == ip,
-        _ => {
-            let plain = dpapi(&blob, false).map_err(|_| consent_error())?;
+    if cache.as_ref().is_none_or(|(sealed, _, _)| *sealed != blob) {
+        let plain = dpapi(&blob, false).map_err(|_| consent_error())?;
+        if let Some(raw) = plain.strip_prefix(DYNAMIC_SCHEMA.as_bytes()) {
+            // A v1 host grant never authorizes other hosts. A v2 record contains only
+            // the one exact canonical home, not a wildcard, list of addresses, or prefix.
+            crate::lan::Lan::canonical_scope(raw).ok_or_else(consent_error)?;
+            let scope = std::str::from_utf8(raw).map_err(|_| consent_error())?;
+            *cache = Some((blob, scope.to_string(), PublicMode::Dynamic));
+        } else {
             let rest = plain
                 .strip_prefix(PUBLIC_SCHEMA.as_bytes())
                 .ok_or_else(consent_error)?;
@@ -400,15 +479,24 @@ fn consent_for(dir: &Path, home: &str, ip: Ipv4Addr) -> Result<(), crate::lan::D
             if saved_ip.to_string() != addr {
                 return Err(consent_error().into());
             }
-            let matches = scope == home && saved_ip == ip;
-            *cache = Some((blob, scope.to_owned(), saved_ip));
-            matches
+            *cache = Some((blob, scope.to_owned(), PublicMode::Exact(saved_ip)));
         }
-    };
-    if allowed {
-        Ok(())
-    } else {
-        Err(Waiting("Сеть или адрес ПК изменились. Для доступа с телефона повторите настройку общедоступной сети в установщике."))
+    }
+    match cache.as_ref() {
+        Some((_, scope, mode))
+            if scope == home
+                && matches!(mode, PublicMode::Dynamic)
+                && usable_dynamic_ip(scope, ip) =>
+        {
+            Ok(*mode)
+        }
+        Some((_, scope, PublicMode::Exact(saved))) if scope == home && *saved == ip => {
+            Ok(PublicMode::Exact(ip))
+        }
+        Some((_, scope, PublicMode::Exact(_))) if scope == home => Err(Waiting(PUBLIC_MISMATCH)),
+        _ => Err(Waiting(
+            "Другая сеть или адаптер. Вернитесь в ранее подтверждённую домашнюю сеть.",
+        )),
     }
 }
 pub fn require_public_consent(lan: crate::lan::Lan) -> Result<(), crate::lan::DiscoveryError> {
@@ -416,6 +504,20 @@ pub fn require_public_consent(lan: crate::lan::Lan) -> Result<(), crate::lan::Di
     consent_for(&local_dir()?, &home, lan.ip)
 }
 
+/// Announce only while the explicit roaming opt-in still exists and matches the current physical home.
+pub fn allows_discovery(lan: crate::lan::Lan) -> bool {
+    if !lan.is_public() {
+        return false;
+    }
+    let (Ok(dir), Some(home)) = (local_dir(), lan.scope_key()) else {
+        return false;
+    };
+    matches!(consent_mode(&dir, &home, lan.ip), Ok(PublicMode::Dynamic))
+        && matches!(
+            check_pinned_scope(&dir.join("home-network.dpapi"), false, Some(&home)),
+            Ok(true)
+        )
+}
 fn verify_public_target(lan: crate::lan::Lan, scope: &str, ip: Ipv4Addr) -> Result<(), String> {
     if !lan.is_public() || lan.ip != ip || lan.scope_key().as_deref() != Some(scope) {
         return Err("Сеть или адрес изменились. Повторите настройку в установщике.".into());
@@ -428,6 +530,23 @@ fn grant_consent(
     ip: Ipv4Addr,
     current: impl FnOnce() -> Result<crate::lan::Lan, String>,
 ) -> Result<(), String> {
+    save_grant(dir, scope, ip, PublicMode::Exact(ip), current)
+}
+fn grant_dynamic(
+    dir: &Path,
+    scope: &str,
+    ip: Ipv4Addr,
+    current: impl FnOnce() -> Result<crate::lan::Lan, String>,
+) -> Result<(), String> {
+    save_grant(dir, scope, ip, PublicMode::Dynamic, current)
+}
+fn save_grant(
+    dir: &Path,
+    scope: &str,
+    ip: Ipv4Addr,
+    mode: PublicMode,
+    current: impl FnOnce() -> Result<crate::lan::Lan, String>,
+) -> Result<(), String> {
     let _guard = profile_lock(dir)?;
     verify_public_target(current()?, scope, ip)?;
     // No pairing creation, reset, credential access, or replacement of a different home.
@@ -438,7 +557,11 @@ fn grant_consent(
     persist(
         dir,
         &file,
-        format!("{PUBLIC_SCHEMA}{scope} {ip}").as_bytes(),
+        match mode {
+            PublicMode::Exact(_) => format!("{PUBLIC_SCHEMA}{scope} {ip}"),
+            PublicMode::Dynamic => format!("{DYNAMIC_SCHEMA}{scope}"),
+        }
+        .as_bytes(),
         exists,
     )
 }
@@ -447,6 +570,12 @@ pub fn authorize_public(scope: &str, ip: Ipv4Addr) -> Result<(), String> {
     let current = || crate::lan::inspect_public_home().map_err(crate::lan::DiscoveryError::note);
     verify_public_target(current()?, scope, ip)?;
     grant_consent(&local_dir()?, scope, ip, current)
+}
+pub fn authorize_dynamic(scope: &str, ip: Ipv4Addr) -> Result<(), String> {
+    crate::lan::Lan::canonical_scope(scope.as_bytes()).ok_or_else(consent_error)?;
+    let current = || crate::lan::inspect_public_home().map_err(crate::lan::DiscoveryError::note);
+    verify_public_target(current()?, scope, ip)?;
+    grant_dynamic(&local_dir()?, scope, ip, current)
 }
 fn revoke_consent(dir: &Path) -> Result<(), String> {
     if check_directory(dir)? {
@@ -536,6 +665,23 @@ fn load_scoped(
                 start,
                 end,
                 note: "",
+            });
+        }
+        if previous_ip != ip && clock < end && scope_exists && home.is_some() {
+            // The Windows home pin matched, the old TLS keypair parsed and its cert
+            // remains valid. Reissue *only* its leaf for the newly verified IP SAN.
+            // Retain original expiry. Never do this on first migration, date error,
+            // different home, explicit reset, or certificate expiration.
+            let key = id.signing_key()?;
+            let start_date = time::OffsetDateTime::from_unix_timestamp(start).map_err(|_| bad())?;
+            let end_date = time::OffsetDateTime::from_unix_timestamp(end).map_err(|_| bad())?;
+            let id = issue(vec![ip.to_string()], key, id.token, start_date, end_date)?;
+            persist(dir, &file, &record(&id, ip)?, true)?;
+            return Ok(Loaded {
+                id,
+                start,
+                end,
+                note: "Домашний адрес ПК изменился. При необходимости подключите телефон по QR.",
             });
         }
         note = if clock >= end {
@@ -690,7 +836,7 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&raw).unwrap();
         // Boolean assertions keep test output free from all keys/tokens even if a test fails.
         assert!(
-            json.as_object().unwrap().len() == 5
+            json.as_object().unwrap().len() == 6
                 && json["wake_mac"].is_null()
                 && json["wake_broadcast"].is_null()
         );
@@ -801,3 +947,7 @@ mod tests {
         assert!(load_at(&dir, b, true).is_ok());
     }
 }
+
+#[path = "roaming_tests.rs"]
+#[cfg(test)]
+mod roaming_tests;

@@ -126,11 +126,23 @@ class Controls127ScreenTest {
     @Test fun v129ActualTapsOnlySendCurrentPinnedIdsOnce(){
         val ctl=Robolectric.buildActivity(MainActivity::class.java).setup();val a=ctl.get();val p=paired()
         val calls=CopyOnWriteArrayList<Pair<String,String>>();val id="c".repeat(32)
+        val metadataMethods=CopyOnWriteArrayList<String>()
+        fun commandCalls():List<Pair<String,String>> {
+            // update() independently schedules the existing read-only update metadata GET.
+            // That request may complete before or after a button tap, but must have no body.
+            assertTrue(calls.filter{it.first=="/api/update/android"}.all{it.second.isEmpty()})
+            assertTrue(metadataMethods.all{it=="GET"})
+            return calls.filter{it.first!="/api/status" && it.first!="/api/update/android"}
+        }
         val j=status();j.getJSONObject("capabilities").put("display_off",true).put("quick_launch",true)
         j.put("apps",org.json.JSONArray().put(JSONObject().put("id",id).put("name","Почта").put("icon","app")))
         val api=RemoteApi(p){u:URL->object:HttpsURLConnection(u){
             val bytes=java.io.ByteArrayOutputStream()
-            override fun getResponseCode():Int {calls+=u.path to bytes.toString("UTF-8");return 200}
+            override fun getResponseCode():Int {
+                if(u.path=="/api/update/android")metadataMethods+=requestMethod
+                calls+=u.path to bytes.toString("UTF-8")
+                return if(u.path=="/api/update/android")404 else 200
+            }
             override fun getInputStream()=(if(u.path=="/api/status")j.toString()else """{"ok":true}""").byteInputStream()
             override fun getOutputStream()=bytes;override fun connect(){};override fun disconnect(){};override fun usingProxy()=false
             override fun getCipherSuite()="TLS";override fun getLocalCertificates():Array<Certificate>?=null;override fun getServerCertificates():Array<Certificate> = emptyArray()
@@ -141,7 +153,7 @@ class Controls127ScreenTest {
             val phone=find(root,"Погасить экраны");val tile=find(root,"Почта")
             phone.performClick();phone.performClick()
             await{calls.any{it.first=="/api/status"} && !field(a,"busy").getBoolean(a)}
-            assertEquals(listOf("/api/display/off" to "{}"),calls.filter{it.first!="/api/status"})
+            assertEquals(listOf("/api/display/off" to "{}"),commandCalls())
             tile.performClick();tile.performClick()
             await{calls.count{it.first=="/api/status"}>=2 && !field(a,"busy").getBoolean(a)}
             assertEquals("""{"id":"$id"}""",calls.single{it.first=="/api/launch"}.second)
@@ -151,7 +163,7 @@ class Controls127ScreenTest {
             invoke(a,"enable");assertFalse(tile.isShown);assertFalse(phone.isShown)
             invoke(a,"update",JSONObject::class.java to j);j.put("apps",org.json.JSONArray());invoke(a,"update",JSONObject::class.java to j)
             tile.performClick();assertFalse(field(a,"busy").getBoolean(a))
-            assertEquals(2,calls.count{it.first!="/api/status"})
+            assertEquals(listOf("/api/display/off" to "{}", "/api/launch" to """{"id":"$id"}"""),commandCalls())
         }finally{ctl.pause().stop().destroy()}
     }
     @Test fun featureVisibilityTracksPairedServerAndIgnoresLegacyFanMetrics(){

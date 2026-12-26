@@ -76,7 +76,96 @@ fn verified_offer(raw: &[u8], key: &[u8], m: &Manifest) -> Result<Blob> {
         size: setup.size,
     })
 }
+fn check_repair_identity(m: &Manifest, running: &str, bytes: &[u8]) -> Result<()> {
+    if m.version != running
+        || m.windows.size != bytes.len() as u64
+        || m.windows.sha256 != hash(bytes)
+    {
+        return Err("repair_version".into());
+    }
+    Ok(())
+}
+
+fn repair_result(code: Option<i32>) -> Result<()> {
+    match code {
+        Some(0) => Ok(()),
+        Some(6) => Err("repair_cancelled".into()),
+        _ => Err("repair_not_confirmed".into()),
+    }
+}
+
+fn setup_command(path: &Path) -> Result<Command> {
+    let mut cmd = Command::new(path);
+    cmd.current_dir(path.parent().ok_or_else(invalid)?)
+        .env("PATH", system_search_path()?)
+        .env_remove("PC_BUDDY_UPDATE_READY_EVENT")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    Ok(cmd)
+}
+
 impl Source {
+    /// Only the local, explicitly confirmed recovery button reaches this method.
+    /// No arbitrary helper/file dialog, fork origin, update policy, or caller-supplied argument.
+    #[allow(
+        dead_code,
+        reason = "The shared update module also builds into the passive updater binary."
+    )]
+    pub(crate) fn repair_public_home(current: impl Fn() -> bool) -> Result<()> {
+        standard_token()?;
+        let exe = std::env::current_exe().map_err(|_| invalid())?;
+        let dir = exe.parent().ok_or_else(invalid)?;
+        if !current()
+            || !exe
+                .file_name()
+                .is_some_and(|s| s.eq_ignore_ascii_case("PocketPCRemote.exe"))
+            || dir
+                .join(".pcbuddy-update-pending-v1")
+                .try_exists()
+                .map_err(|_| invalid())?
+        {
+            return Err("repair_unavailable".into());
+        }
+        let source = Self::from_install(dir)?;
+        // Reject offline/fork/default overrides *before* any request, even for metadata.
+        let channel = trusted_channel(&source, option_env!("PCBUDDY_UPDATE_BASE"))?.for_release(
+            env!("CARGO_PKG_VERSION"),
+            option_env!("PCBUDDY_UPDATE_BASE"),
+        )?;
+        let key = hex(PIN.trim())?;
+        let m = verify_env(&channel.get("latest.json", 8192)?, &key)?;
+        if m.version != env!("CARGO_PKG_VERSION") {
+            return Err("repair_version".into());
+        }
+        check_repair_identity(&m, env!("CARGO_PKG_VERSION"), &read(&exe, MAX)?)?;
+        let raw = channel.get(&format!("artifacts-{}.json", m.version), 16384)?;
+        let blob = verified_offer(&raw, &key, &m)?;
+        if !current() {
+            return Err("repair_stale".into());
+        }
+        let data = channel.get(&setup_name(&m.version)?, blob.size)?;
+        let mut wizard = None;
+        stage_and_launch(&known_local_data()?, &m.version, &blob, &data, |p| {
+            if !current() {
+                return Err("repair_stale".into());
+            }
+            wizard = Some(
+                setup_command(p)?
+                    .arg("--repair-public-home")
+                    .spawn()
+                    .map_err(|_| "setup_launch_failed")?,
+            );
+            Ok(())
+        })?;
+        // Never hold cache or file pins while a person is deciding in the interactive wizard.
+        let exit = wizard
+            .ok_or("setup_launch_failed")?
+            .wait()
+            .map_err(|_| "repair_not_confirmed")?;
+        repair_result(exit.code())
+    }
+
     /// Metadata only. A complete authenticated setup works even if the installed
     /// helper is too old or the installed main EXE cannot be safely swapped.
     pub fn setup_offer(&self, m: &Manifest) -> Result<Blob> {
@@ -95,13 +184,7 @@ impl Source {
         stage_and_launch(&known_local_data()?, version, blob, &data, |p| {
             // No shell/URL, elevation, silent arguments or inherited working directory.
             // Keep the normal interactive environment, but never leak a transaction signal.
-            let mut child = Command::new(p)
-                .current_dir(p.parent().ok_or_else(invalid)?)
-                .env("PATH", system_search_path()?)
-                .env_remove("PC_BUDDY_UPDATE_READY_EVENT")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
+            let mut child = setup_command(p)?
                 .spawn()
                 .map_err(|_| "setup_launch_failed")?;
             // This wait is on the background worker, not the UI. Do not close the panel

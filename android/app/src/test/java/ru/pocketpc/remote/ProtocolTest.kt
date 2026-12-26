@@ -234,7 +234,7 @@ class ProtocolTest {
             if(expectedVersion!=null){
                 assertTrue("Use the loopback-only dry run",loop);assertEquals("PC Buddy QA",j.getString("pc_name"))
                 assertEquals(expectedVersion,j.getString("server_version"))
-                if(expectedVersion in setOf("1.2.8","1.2.9","1.3.0")) {
+                if(expectedVersion in setOf("1.2.8","1.2.9","1.3.0","1.3.1")) {
                     assertFalse("CPU fan must be absent",j.has("cpu_fan_rpm"))
                     assertFalse("GPU fan must be absent",j.has("gpu_fan_rpm"))
                     assertTrue("CPU temperature key remains",j.has("cpu_temp_c"))
@@ -246,7 +246,7 @@ class ProtocolTest {
                     val unauth=RemoteApi(Pairing.parse(code(p.origin,sha=p.pin,token=if(p.token=="0".repeat(64))"1".repeat(64) else "0".repeat(64))),open)
                     assertEquals(401,assertThrows(HttpFailure::class.java){unauth.artwork(digest)}.status)
                 }
-                if(expectedVersion in setOf("1.2.9","1.3.0")){
+                if(expectedVersion in setOf("1.2.9","1.3.0","1.3.1")){
                     assertTrue(ControlStatus.supports(j,"display_off"));assertTrue(ControlStatus.supports(j,"quick_launch"))
                     val id=QuickApps.from(j).first().id
                     val unauth=RemoteApi(Pairing.parse(code(p.origin,sha=p.pin,token=if(p.token=="0".repeat(64))"1".repeat(64) else "0".repeat(64))),open)
@@ -267,7 +267,7 @@ class ProtocolTest {
                     assertEquals(400,reject("/api/launch",JSONObject().put("id",id).put("extra",1).toString()))
                     assertTrue(api.displayOff().getBoolean("ok"));assertTrue(api.launchApp(id).getBoolean("ok"))
                 }
-                if(expectedVersion=="1.3.0")assertEquals(NetworkReading("ethernet",125_000_000,8_400_000),NetworkReading.from(j))
+                if(expectedVersion in setOf("1.3.0","1.3.1"))assertEquals(NetworkReading("ethernet",125_000_000,8_400_000),NetworkReading.from(j))
                 for(cap in listOf("media","sleep","restart","power_timer"))assertTrue(cap,ControlStatus.supports(j,cap))
             }
             if(loop && j.optString("pc_name")=="PC Buddy QA" && ControlStatus.supports(j,"power_timer")){
@@ -276,6 +276,14 @@ class ProtocolTest {
                 assertTrue(api.confirm("sleep",ticket,60).getBoolean("ok"))
                 val t=ControlStatus.timer(api.status());assertEquals("sleep",t?.action);assertTrue(t?.seconds in 1..60)
                 assertTrue(api.cancelTimer().getBoolean("ok"));assertTrue(api.status().isNull("power_timer"))
+            }
+            if(expectedVersion=="1.3.1") {
+                assertNotNull("1.3.1 QR must contain the stable public key pin",p.spkiSha256)
+                val badPin=if(p.spkiSha256=="0".repeat(64))"1".repeat(64) else "0".repeat(64)
+                val wrongKey=JSONObject().put("url",p.origin).put("sha256",p.pin).put("spki_sha256",badPin).put("token",p.token)
+                val wrongInvite="pcr1:"+Base64.getUrlEncoder().withoutPadding().encodeToString(wrongKey.toString().toByteArray())
+                val wrongSpki=RemoteApi(Pairing.parse(wrongInvite),open)
+                assertTrue("Wrong SPKI must fail TLS even when DER matches",runCatching{wrongSpki.status()}.exceptionOrNull() is javax.net.ssl.SSLException)
             }
             val wrong=Pairing.parse(code(p.origin,sha="a".repeat(64),token=p.token))
             val invalid=RemoteApi(wrong,open)
